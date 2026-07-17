@@ -41,8 +41,7 @@ class Loader {
         ss << line;
         ss >> add_size;
         ss >> del_size;
-        m_batch_size[pos_batch].first = add_size;
-        m_batch_size[pos_batch].second = del_size;
+        m_batch_size.push_back(Hybrid(add_size, del_size));
         pos_batch += 1;
         total_add += add_size;
         total_del += del_size;
@@ -50,11 +49,11 @@ class Loader {
     infile.close();
     m_weight = weight;
     if(m_weight){
-      added_edges_w.reserve(total_add);
-      deleted_edges_w.reserve(total_del);
+      added_edges_w.resize(total_add);
+      deleted_edges_w.resize(total_del);
     }else{
-      added_edges_.reserve(total_add);
-      deleted_edges_.reserve(total_del);
+      added_edges_.resize(total_add);
+      deleted_edges_.resize(total_del);
     }
     m_add_size = total_add;
     m_del_size = total_del;

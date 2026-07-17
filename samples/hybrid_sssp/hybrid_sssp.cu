@@ -5,7 +5,9 @@
 // in the root directory of this source distribution.
 // ----------------------------------------------------------------
 #include <functional>
+#include <algorithm>
 #include <map>
+#include <vector>
 #include <framework/framework.cuh>
 #include <framework/hybrid_policy.h>
 #include <framework/clion_cuda.cuh>
@@ -22,6 +24,10 @@ DECLARE_bool(print_ranks);
 DECLARE_string(output);
 DECLARE_bool(check);
 DECLARE_int32(prio_delta);
+DECLARE_bool(cpu_oom_baseline);
+DECLARE_bool(oom_um);
+DECLARE_int32(hybrid);
+DECLARE_double(cache);
 
 namespace hybrid_sssp
 {
@@ -157,7 +163,21 @@ namespace hybrid_sssp
                              TBuffer *p_buffer,    //dst_buffer
                              TValue *p_value) override   //dst_value
         {
-            if(*p_parent == src){
+            const bool parent_edge_deleted = (*p_parent == src);
+#if 0  // Debug trace for selected vertices.
+            if (dst == 36409715u || dst == 31165827u ||
+                dst == 38120994u || dst == 38317558u) {
+                printf("[trace][del_propagate] src=%u dst=%u parent=%u "
+                       "matched=%u value=%u buffer=%u\n",
+                       static_cast<unsigned>(src),
+                       static_cast<unsigned>(dst),
+                       static_cast<unsigned>(*p_parent),
+                       static_cast<unsigned>(parent_edge_deleted),
+                       static_cast<unsigned>(*p_value),
+                       static_cast<unsigned>(*p_buffer));
+            }
+#endif
+            if(parent_edge_deleted){
                 *p_buffer = UINT32_MAX;
                 *p_value = UINT32_MAX;
                 *p_parent = UINT32_MAX;
@@ -193,7 +213,6 @@ namespace hybrid_sssp
     };
 }
 
-
 /**
  * Δ = cw/d,
     where d is the average degree in the graph, w is the average
@@ -204,6 +223,18 @@ namespace hybrid_sssp
 bool HybridSSSP()
 {
     assert(UINT32_MAX == UINT_MAX);
+    if (FLAGS_cpu_oom_baseline && FLAGS_oom_um)
+    {
+        fprintf(stderr,
+                "--cpu_oom_baseline and --oom_um are mutually exclusive\n");
+        return false;
+    }
+    if (FLAGS_cpu_oom_baseline || FLAGS_oom_um)
+    {
+        FLAGS_hybrid = 0;
+        FLAGS_cache = 0;
+    }
+
     // typedef sepgraph::engine::Engine<distance_t, distance_t, distance_t, hybrid_sssp::SSSP, index_t> HybridEngine;
     typedef sepgraph::engine::Engine<distance_t, distance_t, distance_t, hybrid_sssp::SSSP, index_t> HybridEngine;
     HybridEngine engine(sepgraph::policy::AlgoType::TRAVERSAL_SCHEME);
@@ -246,28 +277,85 @@ bool HybridSSSP()
 
     engine.SetOptions(engine_opt);
     engine.InitGraph(source_node);
-    engine.Start(init_prio);
+    engine.ResetCacheMiss();
+    double init_compute_time_ms = engine.Start(init_prio);
+    // Capture the initial SSSP result before cache construction and before any
+    // incremental graph update. This distinguishes an initial-convergence
+    // difference from one introduced by update_tree_add/ExecutePolicy_All.
+    // engine.DumpTraceVertices("after_initial", 0);
     //PrintCacheNode() are used to detect the cache is right or not.
     bool success = true;
     engine.compute_hot_vertices_sssp();
     engine.confirm_candidate_batch();
-    engine.LoadCache();
+    double init_cache_load_time_ms = engine.LoadCache();
+    engine.ResetCacheMiss();
+    engine.Resettransfer();
+    printf("[metric][initial] phase=initial compute_time_ms=%.3f cache_load_time_ms=%.3f\n",
+           init_compute_time_ms,
+           init_cache_load_time_ms);
     // engine.PrintCacheNode();
     engine.get_update_file();
     std::pair<index_t,index_t> local_begin;
     local_begin.first = 0; //first is add
     local_begin.second = 0; // second is del
     index_t NumOfSnapShots = 0;
+    // while(true){
+    //     if(NumOfSnapShots==10) break;
+    //     double del_compute_time_ms = engine.del_edge(local_begin,NumOfSnapShots);
+    //     uint64_t del_cache_miss_count = engine.GatherCacheMiss();
+    //     uint64_t del_total_access_count = engine.GatherTransfer();
+    //     double del_cache_miss_rate = del_total_access_count == 0
+    //         ? 0.0
+    //         : static_cast<double>(del_cache_miss_count) / static_cast<double>(del_total_access_count);
+
+    //     double add_compute_time_ms = engine.add_edge(local_begin,NumOfSnapShots);
+    //     uint64_t add_cache_miss_count = engine.GatherCacheMiss();
+    //     uint64_t add_total_access_count = engine.GatherTransfer();
+    //     double add_cache_miss_rate = add_total_access_count == 0
+    //         ? 0.0
+    //         : static_cast<double>(add_cache_miss_count) / static_cast<double>(add_total_access_count);
+
+    //     double compute_time_ms = del_compute_time_ms + add_compute_time_ms;
+    //     uint64_t cache_miss_count = del_cache_miss_count + add_cache_miss_count;
+    //     uint64_t total_access_count = del_total_access_count + add_total_access_count;
+    //     double cache_miss_rate = total_access_count == 0
+    //         ? 0.0
+    //         : static_cast<double>(cache_miss_count) / static_cast<double>(total_access_count);
+    //     engine.compute_hot_vertices_sssp();
+    //     engine.confirm_candidate_batch();
+    //     engine.evication_cache();
+    //     engine.compact_cache();
+    //     double cache_load_time_ms = engine.LoadCache();
+    //     printf("[metric] batch=%u compute_time_ms=%.3f del_compute_time_ms=%.3f add_compute_time_ms=%.3f cache_load_time_ms=%.3f cache_miss_count=%llu total_access_count=%llu cache_miss_rate=%.6f del_cache_miss_count=%llu del_total_access_count=%llu del_cache_miss_rate=%.6f add_cache_miss_count=%llu add_total_access_count=%llu add_cache_miss_rate=%.6f\n",
+    //            static_cast<unsigned>(NumOfSnapShots),
+    //            compute_time_ms,
+    //            del_compute_time_ms,
+    //            add_compute_time_ms,
+    //            cache_load_time_ms,
+    //            static_cast<unsigned long long>(cache_miss_count),
+    //            static_cast<unsigned long long>(total_access_count),
+    //            cache_miss_rate,
+    //            static_cast<unsigned long long>(del_cache_miss_count),
+    //            static_cast<unsigned long long>(del_total_access_count),
+    //            del_cache_miss_rate,
+    //            static_cast<unsigned long long>(add_cache_miss_count),
+    //            static_cast<unsigned long long>(add_total_access_count),
+    //            add_cache_miss_rate);
+    //     NumOfSnapShots+=1;
+    // }
     while(true){
         if(NumOfSnapShots==10) break;
-        std::cout<<"batch number "<<NumOfSnapShots<<std::endl;
-        engine.del_edge(local_begin,NumOfSnapShots);
-        engine.add_edge(local_begin,NumOfSnapShots);
-        engine.compute_hot_vertices_sssp();
-        engine.confirm_candidate_batch();
-        engine.evication_cache();
-        engine.compact_cache();
-        engine.LoadCache();
+        printf("\n[metric][batch-begin] batch=%u\n",
+               static_cast<unsigned>(NumOfSnapShots));
+        double del_compute_time_ms = engine.del_edge(local_begin,NumOfSnapShots);
+        // engine.DumpTraceVertices("after_del", NumOfSnapShots);
+        double add_compute_time_ms = engine.add_edge(local_begin,NumOfSnapShots);
+        double compute_time_ms = del_compute_time_ms + add_compute_time_ms;
+        printf("[metric][batch-summary] batch=%u compute_time_ms=%.3f del_compute_time_ms=%.3f add_compute_time_ms=%.3f\n",
+               static_cast<unsigned>(NumOfSnapShots),
+               compute_time_ms,
+               del_compute_time_ms,
+               add_compute_time_ms);
         NumOfSnapShots+=1;
     }
     engine.GatherValue();

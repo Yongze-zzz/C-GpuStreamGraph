@@ -346,6 +346,16 @@ graph_t *ReadGraphMarket_bigdata(char *filename,idx_t weight_num)
     infile.close();
     graph->nvtxs++;
 
+    // xadj_pri is grown from source ids while nvtxs is computed from both
+    // source and destination ids.  If the max-numbered vertex only appears as
+    // a destination, the later prefix-sum loop still visits it; make those
+    // missing source buckets explicit zero-degree vertices instead of reading
+    // past the vector.
+    if (xadj_pri.size() < static_cast<size_t>(graph->nvtxs))
+    {
+        xadj_pri.resize(graph->nvtxs, 0);
+    }
+
     //vwgt = graph->vwgt = (idx_t *) calloc((0 * graph->nvtxs), sizeof(idx_t));  // file doesn't store node weights though.
     graph->readvw = false;
 
@@ -400,7 +410,7 @@ graph_t *ReadGraphMarket_bigdata(char *filename,idx_t weight_num)
 
     }
     infile.close();
-    delete[] outDegreeCounter;
+    free(outDegreeCounter);
 
     return graph;
 }

@@ -98,6 +98,14 @@ DEFINE_bool(weight, true, "1:has weight = 1");
 DEFINE_string(updatefile, "", "A file with a graph need to be update");
 DEFINE_string(update_size, "", "A file with a graph need to be update");
 DEFINE_double(cache, 4, "4:4gb cache 2:2gb cache");
+DEFINE_bool(cpu_oom_baseline, false,
+            "CPU owns vertex state and PMA graph data; GPU accesses them through zero-copy mapped host memory and uses no hot-edge cache");
+DEFINE_bool(oom_um, false,
+            "CPU-preferred CUDA Unified Memory for vertex state and PMA graph data; mutually exclusive with cpu_oom_baseline");
+DEFINE_int32(cpu_sparse_threshold, -1,
+             "CPU processes SSSP vertices with out-degree <= this value in host-accessible OOM modes; -1 keeps computation GPU-only");
+DEFINE_int32(cpu_threads, 0,
+             "Demo: CPU worker threads for CPU/GPU split; 0 uses hardware_concurrency");
 template<typename App>
 struct Skeleton {
     int operator()(int argc, char **argv) {

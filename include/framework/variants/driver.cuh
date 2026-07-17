@@ -415,7 +415,21 @@ namespace sepgraph {
             {
                 index_t src = del_edges_d[i+loca_begin].u;
                 index_t dst = del_edges_d[i+loca_begin].v;
-                if(node_parent_datum[dst]==src){
+                const bool parent_edge_deleted = (node_parent_datum[dst] == src);
+#if 0  // Debug trace for selected vertices.
+                if (dst == 36409715u || dst == 31165827u ||
+                    dst == 38120994u || dst == 38317558u) {
+                    printf("[trace][del_seed] src=%u dst=%u parent=%u "
+                           "matched=%u value=%u buffer=%u\n",
+                           static_cast<unsigned>(src),
+                           static_cast<unsigned>(dst),
+                           static_cast<unsigned>(node_parent_datum[dst]),
+                           static_cast<unsigned>(parent_edge_deleted),
+                           static_cast<unsigned>(node_value_datum[dst]),
+                           static_cast<unsigned>(node_buffer_datum[dst]));
+                }
+#endif
+                if(parent_edge_deleted){
                     TBuffer init_buffer = app_inst.GetInitBuffer(dst);
                     node_buffer_datum[dst] = init_buffer;
                     node_value_datum[dst] = app_inst.GetInitValue(dst);

@@ -544,15 +544,42 @@ namespace sepgraph
                 TBuffer buffer_to_push = meta_data.m_buffer_to_push;
                 // TBuffer buffer_to_push = m_buffer_datum[meta_data.m_src];
                 if (dst!=UINT32_MAX)
-                {  
+                {
+#if 0  // Debug trace for selected vertices.
+                    const bool trace_dst =
+                            dst == 36409715u || dst == 31165827u ||
+                            dst == 38120994u || dst == 38317558u;
+                    const TBuffer candidate = buffer_to_push + weight;
+                    const TBuffer old_buffer =
+                            atomicAdd(&m_buffer_datum[dst], static_cast<TBuffer>(0));
+#endif
                     //here need correct
-                        m_app_inst.AccumulateBuffer(meta_data.m_src,
-                                                         dst,
-                                                        weight,
-                                                        &m_parent_datum[dst],
-                                                        &m_buffer_datum[dst],
-                                                        buffer_to_push);
-                         //insert edges to buffer
+                    m_app_inst.AccumulateBuffer(meta_data.m_src,
+                                                dst,
+                                                weight,
+                                                &m_parent_datum[dst],
+                                                &m_buffer_datum[dst],
+                                                buffer_to_push);
+#if 0  // Debug trace for selected vertices.
+                    if (trace_dst && candidate <= old_buffer) {
+                        printf("[trace][gpu_edge] src=%u dst=%u src_buffer=%u "
+                               "weight=%u candidate=%u old_buffer=%u "
+                               "new_buffer=%u parent=%u\n",
+                               static_cast<unsigned>(meta_data.m_src),
+                               static_cast<unsigned>(dst),
+                               static_cast<unsigned>(buffer_to_push),
+                               static_cast<unsigned>(weight),
+                               static_cast<unsigned>(candidate),
+                               static_cast<unsigned>(old_buffer),
+                               static_cast<unsigned>(atomicAdd(
+                                       &m_buffer_datum[dst],
+                                       static_cast<TBuffer>(0))),
+                               static_cast<unsigned>(atomicAdd(
+                                       &m_parent_datum[dst],
+                                       static_cast<TValue>(0))));
+                    }
+#endif
+                    //insert edges to buffer
                 }
 
                 return true;

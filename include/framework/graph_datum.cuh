@@ -22,11 +22,14 @@
 #include <stdgpu/vector.cuh>
 #include <stdgpu/unordered_map.cuh>
 #include <cub/cub.cuh>
+#include <cstring>
 #define PRIORITY_SAMPLE_SIZE 1000
 
 DECLARE_int32(SEGMENT);
 DECLARE_double(wl_alloc_factor);
 DECLARE_double(cache);
+DECLARE_bool(cpu_oom_baseline);
+DECLARE_bool(oom_um);
 namespace sepgraph {
     namespace graphs {
         cub::CachingDeviceAllocator  g_allocator(true); 
@@ -76,11 +79,17 @@ namespace sepgraph {
             // groute::graphs::single::NodeOutputDatum<TValue> m_node_value_datum;
             // groute::graphs::single::NodeOutputDatum<TBuffer> m_node_buffer_datum;
             // groute::graphs::single::NodeOutputDatum<uint32_t> m_node_parent_datum;
-            TValue *m_node_value_datum;
-            TBuffer *m_node_buffer_datum;
-            TValue *m_node_parent_datum;
-            TValue *m_node_level_datum;
-            bool *m_node_reset_datum;
+            TValue *m_node_value_datum = nullptr;
+            TBuffer *m_node_buffer_datum = nullptr;
+            TValue *m_node_parent_datum = nullptr;
+            TValue *m_node_level_datum = nullptr;
+            bool *m_node_reset_datum = nullptr;
+            TValue *m_node_value_host = nullptr;
+            TBuffer *m_node_buffer_host = nullptr;
+            TValue *m_node_parent_host = nullptr;
+            bool *m_node_reset_host = nullptr;
+            bool m_node_state_zero_copy = false;
+            bool m_node_state_unified_memory = false;
             std::vector<TValue> host_value;
             std::vector<TBuffer> host_buffer;
             std::vector<TValue> host_parent;
@@ -142,14 +151,95 @@ namespace sepgraph {
                 // m_node_value_datum.Allocate(vcsr_graph);
                 // m_node_buffer_datum.Allocate(vcsr_graph);
                 // m_node_buffer_tmp_datum.Allocate(vcsr_graph);
-                GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_value_datum, sizeof(TValue)*vcsr_graph.nnodes));
-                GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_buffer_datum, sizeof(TBuffer)*vcsr_graph.nnodes));
-                GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_parent_datum, sizeof(TValue)*vcsr_graph.nnodes));
-                GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_reset_datum, sizeof(bool)*vcsr_graph.nnodes));
+                if (FLAGS_cpu_oom_baseline)
+                {
+                    cudaError_t flag_error = cudaSetDeviceFlags(cudaDeviceMapHost);
+                    if (flag_error == cudaErrorSetOnActiveProcess)
+                    {
+                        cudaGetLastError();
+                    }
+                    else
+                    {
+                        GROUTE_CUDA_CHECK(flag_error);
+                    }
+                    m_node_state_zero_copy = true;
+                    GROUTE_CUDA_CHECK(cudaHostAlloc((void **)&m_node_value_host,
+                                                    sizeof(TValue) * vcsr_graph.nnodes,
+                                                    cudaHostAllocMapped));
+                    GROUTE_CUDA_CHECK(cudaHostAlloc((void **)&m_node_buffer_host,
+                                                    sizeof(TBuffer) * vcsr_graph.nnodes,
+                                                    cudaHostAllocMapped));
+                    GROUTE_CUDA_CHECK(cudaHostAlloc((void **)&m_node_parent_host,
+                                                    sizeof(TValue) * vcsr_graph.nnodes,
+                                                    cudaHostAllocMapped));
+                    GROUTE_CUDA_CHECK(cudaHostAlloc((void **)&m_node_reset_host,
+                                                    sizeof(bool) * vcsr_graph.nnodes,
+                                                    cudaHostAllocMapped));
+                    GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_node_value_datum,
+                                                               (void *)m_node_value_host, 0));
+                    GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_node_buffer_datum,
+                                                               (void *)m_node_buffer_host, 0));
+                    GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_node_parent_datum,
+                                                               (void *)m_node_parent_host, 0));
+                    GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_node_reset_datum,
+                                                               (void *)m_node_reset_host, 0));
+                }
+                else if (FLAGS_oom_um)
+                {
+                    m_node_state_zero_copy = true;
+                    m_node_state_unified_memory = true;
+                    GROUTE_CUDA_CHECK(cudaMallocManaged(
+                            (void **)&m_node_value_datum,
+                            sizeof(TValue) * vcsr_graph.nnodes,
+                            cudaMemAttachGlobal));
+                    GROUTE_CUDA_CHECK(cudaMallocManaged(
+                            (void **)&m_node_buffer_datum,
+                            sizeof(TBuffer) * vcsr_graph.nnodes,
+                            cudaMemAttachGlobal));
+                    GROUTE_CUDA_CHECK(cudaMallocManaged(
+                            (void **)&m_node_parent_datum,
+                            sizeof(TValue) * vcsr_graph.nnodes,
+                            cudaMemAttachGlobal));
+                    GROUTE_CUDA_CHECK(cudaMallocManaged(
+                            (void **)&m_node_reset_datum,
+                            sizeof(bool) * vcsr_graph.nnodes,
+                            cudaMemAttachGlobal));
+                    m_node_value_host = m_node_value_datum;
+                    m_node_buffer_host = m_node_buffer_datum;
+                    m_node_parent_host = m_node_parent_datum;
+                    m_node_reset_host = m_node_reset_datum;
+
+                    int device = 0;
+                    GROUTE_CUDA_CHECK(cudaGetDevice(&device));
+#define ADVISE_CPU_PREFERRED(ptr, bytes)                                      \
+                    GROUTE_CUDA_CHECK(cudaMemAdvise(                          \
+                            (ptr), (bytes), cudaMemAdviseSetPreferredLocation, \
+                            cudaCpuDeviceId));                                \
+                    GROUTE_CUDA_CHECK(cudaMemAdvise(                          \
+                            (ptr), (bytes), cudaMemAdviseSetAccessedBy, device))
+                    ADVISE_CPU_PREFERRED(m_node_value_datum,
+                                         sizeof(TValue) * vcsr_graph.nnodes);
+                    ADVISE_CPU_PREFERRED(m_node_buffer_datum,
+                                         sizeof(TBuffer) * vcsr_graph.nnodes);
+                    ADVISE_CPU_PREFERRED(m_node_parent_datum,
+                                         sizeof(TValue) * vcsr_graph.nnodes);
+                    ADVISE_CPU_PREFERRED(m_node_reset_datum,
+                                         sizeof(bool) * vcsr_graph.nnodes);
+#undef ADVISE_CPU_PREFERRED
+                }
+                else
+                {
+                    GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_value_datum, sizeof(TValue)*vcsr_graph.nnodes));
+                    GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_buffer_datum, sizeof(TBuffer)*vcsr_graph.nnodes));
+                    GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_parent_datum, sizeof(TValue)*vcsr_graph.nnodes));
+                    GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_reset_datum, sizeof(bool)*vcsr_graph.nnodes));
+                }
                 // GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_tmp_buffer_datum, sizeof(TBuffer)*vcsr_graph.nnodes));
                 // GROUTE_CUDA_CHECK(cudaMalloc((void**)&m_node_level_datum, sizeof(TValue)*vcsr_graph.nnodes));
                 uint64_t unit_gb = 1073741824;
-                if(cache == 4 ){
+                if(FLAGS_cpu_oom_baseline || FLAGS_oom_um){
+                    unit_gb = 0;
+                }else if(cache == 4 ){
                     unit_gb = 1073741824;
                 }else if(cache == 3){
                     unit_gb = 805306365;
@@ -161,7 +251,7 @@ namespace sepgraph {
                     unit_gb = 0;
                 }
                 num_of_cache = unit_gb;
-                LOG("内存分配的边数量 %lu\n", num_of_cache);
+                // LOG("内存分配的边数量 %lu\n", num_of_cache);
                 GROUTE_CUDA_CHECK(cudaMalloc((void**)&d_v, sizeof(index_t)*nnodes));//cache L1
                 GROUTE_CUDA_CHECK(cudaMalloc((void**)&d_sum, sizeof(index_t)*nnodes));//cache L1
                 GROUTE_CUDA_CHECK(cudaMalloc((void**)&cache_edges_l1, sizeof(index_t)*num_of_cache));//cache L1
@@ -256,7 +346,7 @@ namespace sepgraph {
                 return m_node_level_datum;
             }
             void sort_vtx_by_hotness(){
-            LOG("sort vtx by hot\n");
+            // LOG("sort vtx by hot\n");
                 // CubDebugExit(cub::DeviceRadixSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, d_hotness, d_id, nnodes));       
                 (cub::DeviceRadixSort::SortPairsDescending(d_temp_storage, temp_storage_bytes, d_hotness, d_id, nnodes));     
             }
@@ -296,9 +386,16 @@ namespace sepgraph {
 
             void GatherValue() {
                 host_value.resize(nnodes);
-                GROUTE_CUDA_CHECK(cudaMemcpy(
-                        &host_value[0], m_node_value_datum,
-                        (nnodes) * sizeof(TValue), cudaMemcpyDeviceToHost));
+                if (m_node_state_zero_copy)
+                {
+                    host_value.assign(m_node_value_host, m_node_value_host + nnodes);
+                }
+                else
+                {
+                    GROUTE_CUDA_CHECK(cudaMemcpy(
+                            &host_value[0], m_node_value_datum,
+                            (nnodes) * sizeof(TValue), cudaMemcpyDeviceToHost));
+                }
             }
 
             void GatherCacheL1() {
@@ -336,22 +433,43 @@ namespace sepgraph {
 
              void GatherParent() {
                 host_parent.resize(nnodes);
-                GROUTE_CUDA_CHECK(cudaMemcpy(
-                        &host_parent[0], m_node_parent_datum,
-                        (nnodes) * sizeof(TValue), cudaMemcpyDeviceToHost));
+                if (m_node_state_zero_copy)
+                {
+                    host_parent.assign(m_node_parent_host, m_node_parent_host + nnodes);
+                }
+                else
+                {
+                    GROUTE_CUDA_CHECK(cudaMemcpy(
+                            &host_parent[0], m_node_parent_datum,
+                            (nnodes) * sizeof(TValue), cudaMemcpyDeviceToHost));
+                }
             }
 
             void GatherBuffer() {
                 host_buffer.resize(nnodes);
-                GROUTE_CUDA_CHECK(cudaMemcpy(
-                        &host_buffer[0], m_node_buffer_datum,
-                        (nnodes) * sizeof(TBuffer), cudaMemcpyDeviceToHost));
+                if (m_node_state_zero_copy)
+                {
+                    host_buffer.assign(m_node_buffer_host, m_node_buffer_host + nnodes);
+                }
+                else
+                {
+                    GROUTE_CUDA_CHECK(cudaMemcpy(
+                            &host_buffer[0], m_node_buffer_datum,
+                            (nnodes) * sizeof(TBuffer), cudaMemcpyDeviceToHost));
+                }
             }
             void GatherReset(){
                 // reset_node.resize(nnodes);
-                GROUTE_CUDA_CHECK(cudaMemcpy(
-                        &reset_node[0], m_node_reset_datum,
-                        (nnodes) * sizeof(bool), cudaMemcpyDeviceToHost));
+                if (m_node_state_zero_copy)
+                {
+                    std::memcpy(reset_node, m_node_reset_host, (nnodes) * sizeof(bool));
+                }
+                else
+                {
+                    GROUTE_CUDA_CHECK(cudaMemcpy(
+                            &reset_node[0], m_node_reset_datum,
+                            (nnodes) * sizeof(bool), cudaMemcpyDeviceToHost));
+                }
             }
 
         };

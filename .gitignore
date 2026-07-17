@@ -1,0 +1,16 @@
+# Generated build trees and temporary output
+/build/
+/tmp/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Profiling and local database output
+*.qdrep
+*.nsys-rep
+*.sqlite
+
+# Local editor packages and scratch files
+*.vsix
+*.tmp

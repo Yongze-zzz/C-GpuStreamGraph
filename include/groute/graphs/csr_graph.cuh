@@ -46,6 +46,8 @@
 #define DEBUG 0
 DECLARE_int32(hybrid);
 DECLARE_int32(n_stream);
+DECLARE_bool(cpu_oom_baseline);
+DECLARE_bool(oom_um);
 namespace groute
 {
     namespace graphs
@@ -406,17 +408,77 @@ namespace groute
                     compute_capacity();
                     this->segment_edges_actual = (uint64_t *) malloc (sizeof(uint64_t) * segment_count * 2);
                     this->segment_edges_total = (uint64_t *) malloc (sizeof(uint64_t) * segment_count * 2);
+                    if (this->segment_edges_actual == nullptr ||
+                        this->segment_edges_total == nullptr) {
+                        fprintf(stderr,
+                                "PMA segment edge arrays allocation failed: segment_count=%lu bytes_each=%lu actual=%p total=%p\n",
+                                (unsigned long)segment_count,
+                                (unsigned long)(sizeof(uint64_t) * segment_count * 2),
+                                (void *)this->segment_edges_actual,
+                                (void *)this->segment_edges_total);
+                        abort();
+                    }
                     memset(this->segment_edges_actual, 0, sizeof(uint64_t)*this->segment_count*2);
                     memset(this->segment_edges_total, 0, sizeof(uint64_t)*this->segment_count*2);
                     tree_height = floor_log2(segment_count);
                     delta_up = (up_0 - up_h) / tree_height;
                     delta_low = (low_h - low_0) / tree_height;
 
-                    this->edges_ = (index_t *) malloc (sizeof(index_t) * (this->elem_capacity_max));
-                    this->vertices_ = (struct vertex_element *) calloc ((nnodes + 1) , sizeof(struct vertex_element));
-                    this->sync_vertices_ = (struct vertex_sync_element *) calloc ((nnodes + 1) , sizeof(struct vertex_sync_element));
+                    if (FLAGS_oom_um) {
+                        GROUTE_CUDA_CHECK(cudaMallocManaged(
+                                (void **)&this->edges_,
+                                sizeof(index_t) * this->elem_capacity_max,
+                                cudaMemAttachGlobal));
+                        GROUTE_CUDA_CHECK(cudaMallocManaged(
+                                (void **)&this->vertices_,
+                                sizeof(struct vertex_element) * (nnodes + 1),
+                                cudaMemAttachGlobal));
+                        GROUTE_CUDA_CHECK(cudaMallocManaged(
+                                (void **)&this->sync_vertices_,
+                                sizeof(struct vertex_sync_element) * (nnodes + 1),
+                                cudaMemAttachGlobal));
+                        // Initialize from the CPU so these CPU-preferred UM
+                        // pages are not first-touched and populated by GPU.
+                        std::memset(this->vertices_, 0,
+                                sizeof(struct vertex_element) * (nnodes + 1));
+                        std::memset(this->sync_vertices_, 0,
+                                sizeof(struct vertex_sync_element) * (nnodes + 1));
 
-                    memset(edges_, -1, sizeof(index_t)*elem_capacity_max);
+                        int device = 0;
+                        GROUTE_CUDA_CHECK(cudaGetDevice(&device));
+#define ADVISE_PMA_CPU_PREFERRED(ptr, bytes)                                  \
+                        GROUTE_CUDA_CHECK(cudaMemAdvise(                      \
+                                (ptr), (bytes),                               \
+                                cudaMemAdviseSetPreferredLocation,            \
+                                cudaCpuDeviceId));                            \
+                        GROUTE_CUDA_CHECK(cudaMemAdvise(                      \
+                                (ptr), (bytes), cudaMemAdviseSetAccessedBy,    \
+                                device))
+                        ADVISE_PMA_CPU_PREFERRED(
+                                this->edges_,
+                                sizeof(index_t) * this->elem_capacity_max);
+                        ADVISE_PMA_CPU_PREFERRED(
+                                this->vertices_,
+                                sizeof(struct vertex_element) * (nnodes + 1));
+                        ADVISE_PMA_CPU_PREFERRED(
+                                this->sync_vertices_,
+                                sizeof(struct vertex_sync_element) * (nnodes + 1));
+#undef ADVISE_PMA_CPU_PREFERRED
+                    } else {
+                        this->edges_ = (index_t *) malloc (
+                                sizeof(index_t) * this->elem_capacity_max);
+                        this->vertices_ = (struct vertex_element *) calloc (
+                                (nnodes + 1), sizeof(struct vertex_element));
+                        this->sync_vertices_ =
+                                (struct vertex_sync_element *) calloc (
+                                        (nnodes + 1),
+                                        sizeof(struct vertex_sync_element));
+                    }
+
+                    if (!FLAGS_oom_um) {
+                        memset(this->edges_, -1,
+                               sizeof(index_t) * this->elem_capacity_max);
+                    }
                     uint32_t *out_degree = new uint32_t[nnodes];
 
                     for(uint32_t node = 0; node < nnodes; node++){
@@ -451,8 +513,8 @@ namespace groute
                         
 
                     }
-                    std::cout << " look edge_dst[nedges-1] : " << edge_dst[nedges-1]<< " look edge_dst[nedges-2] : " << edge_dst[nedges-1] <<  " nedges-1: " << (nedges-1)<<  " nedges-2: " << (nedges-2)<<std::endl;
-                    std::cout << " edge_[nedges-1] : " << edges_[nedges-1]<< " look edge_dst[nedges-2] : " << edges_[nedges-1] <<  " nedges-1: " << (nedges-1)<<  " nedges-2: " << (nedges-2)<<std::endl;
+                    // std::cout << " look edge_dst[nedges-1] : " << edge_dst[nedges-1]<< " look edge_dst[nedges-2] : " << edge_dst[nedges-1] <<  " nedges-1: " << (nedges-1)<<  " nedges-2: " << (nedges-2)<<std::endl;
+                    // std::cout << " edge_[nedges-1] : " << edges_[nedges-1]<< " look edge_dst[nedges-2] : " << edges_[nedges-1] <<  " nedges-1: " << (nedges-1)<<  " nedges-2: " << (nedges-2)<<std::endl;
                     for (uint32_t i = 1; i < nnodes; i++) {
                         if(sync_vertices_[i].degree == 0) sync_vertices_[i].index = sync_vertices_[i-1].index + sync_vertices_[i-1].degree;
                     }
@@ -464,7 +526,31 @@ namespace groute
                 {
                     assert(start_vertex == 0 && "start-vertex is expected to be 0 here.");
                     uint64_t gaps = elem_capacity - nedges;
+#if DEBUG
+                    fprintf(stderr,
+                            "[pma_spread] enter start=%u end=%u nnodes=%u nedges=%lu elem_capacity=%lu elem_capacity_max=%lu gaps=%lu edges=%p sync_vertices=%p vertices=%p\n",
+                            start_vertex,
+                            end_vertex,
+                            nnodes,
+                            (unsigned long)nedges,
+                            (unsigned long)elem_capacity,
+                            (unsigned long)elem_capacity_max,
+                            (unsigned long)gaps,
+                            (void *)edges_,
+                            (void *)sync_vertices_,
+                            (void *)vertices_);
+                    fflush(stderr);
+#endif
+
                     uint64_t * new_positions = calculate_positions_V1(start_vertex, end_vertex, gaps, nedges);
+#if DEBUG
+                    fprintf(stderr,
+                            "[pma_spread] positions ready ptr=%p first=%lu last=%lu\n",
+                            (void *)new_positions,
+                            new_positions ? (unsigned long)new_positions[start_vertex] : 0UL,
+                            new_positions ? (unsigned long)new_positions[end_vertex - 1] : 0UL);
+                    fflush(stderr);
+#endif
                     // if(DEBUG){
                     //     for(uint32_t curr_vertex = start_vertex;  curr_vertex < end_vertex; curr_vertex++){
                     //         std::cout << "vertex-id: " << curr_vertex << ", index: " << vertices_[curr_vertex].index;
@@ -475,53 +561,186 @@ namespace groute
                     uint64_t read_index, write_index, curr_degree;
                     // uint64_t read_index_w, write_index_w, curr_degree_w;
                     for(uint32_t curr_vertex = end_vertex-1; curr_vertex > start_vertex;curr_vertex-=1){
+#if DEBUG
+                        if ((curr_vertex % 1000000U) == 0U ||
+                            curr_vertex + 16U >= end_vertex ||
+                            curr_vertex < 16U) {
+                            fprintf(stderr,
+                                    "[pma_spread] loop vertex=%u old_index=%lu degree=%lu new_index=%lu\n",
+                                    curr_vertex,
+                                    (unsigned long)sync_vertices_[curr_vertex].index,
+                                    (unsigned long)sync_vertices_[curr_vertex].degree,
+                                    (unsigned long)new_positions[curr_vertex]);
+                            fflush(stderr);
+                        }
+#endif
                         curr_degree = sync_vertices_[curr_vertex].degree;
+                        if (curr_degree == 0) {
+                            sync_vertices_[curr_vertex].index =
+                                    new_positions[curr_vertex];
+                            continue;
+                        }
                         read_index = sync_vertices_[curr_vertex].index + curr_degree - 1;
                         write_index = new_positions[curr_vertex] + curr_degree - 1;
+#if DEBUG
+                        if ((curr_vertex % 1000000U) == 0U ||
+                            curr_vertex + 16U >= end_vertex ||
+                            curr_vertex < 16U) {
+                            fprintf(stderr,
+                                    "[pma_spread] copy vertex=%u degree=%lu read_start=%lu write_start=%lu read_end=%lu write_end=%lu\n",
+                                    curr_vertex,
+                                    (unsigned long)curr_degree,
+                                    (unsigned long)read_index,
+                                    (unsigned long)write_index,
+                                    (unsigned long)(sync_vertices_[curr_vertex].index),
+                                    (unsigned long)(new_positions[curr_vertex]));
+                            fflush(stderr);
+                        }
+#endif
 
                         // if(write_index < read_index) {
                         //     std::cout << "current-vertex: " << curr_vertex << ", read: " << read_index << ", write: " << write_index << ", degree: " << curr_degree << std::endl;
                         // }
+                        if (write_index >= elem_capacity_max ||
+                            read_index >= elem_capacity_max) {
+                            fprintf(stderr,
+                                    "PMA spread index out of range: vertex=%u degree=%lu read=%lu write=%lu elem_capacity=%lu elem_capacity_max=%lu\n",
+                                    curr_vertex,
+                                    (unsigned long)curr_degree,
+                                    (unsigned long)read_index,
+                                    (unsigned long)write_index,
+                                    (unsigned long)elem_capacity,
+                                    (unsigned long)elem_capacity_max);
+                            abort();
+                        }
                         assert(write_index >= read_index && "index anomaly occurred while spreading elements");
                     
                         for (uint32_t i = 0; i < curr_degree; i++)
                         {
+#if DEBUG
+                            if ((curr_vertex % 1000000U) == 0U &&
+                                (i == 0U || i + 1U == curr_degree)) {
+                                fprintf(stderr,
+                                        "[pma_spread] edge_move vertex=%u i=%u/%lu read=%lu write=%lu\n",
+                                        curr_vertex,
+                                        i,
+                                        (unsigned long)curr_degree,
+                                        (unsigned long)read_index,
+                                        (unsigned long)write_index);
+                                fflush(stderr);
+                            }
                             if(curr_vertex==105153950||curr_vertex==105153951){
                                 std::cout <<" 前面 "<< "current-vertex: " << curr_vertex << ", read: " << read_index << ", write: " << write_index << ", degree: " << curr_degree << " 读到的边: "<< edges_[read_index] << " 写到的边： " << edges_[write_index]<<std::endl;
                             }
+#endif
                             edges_[write_index] = edges_[read_index];
+#if DEBUG
                             if(curr_vertex==105153950||curr_vertex==105153951){
                                 std::cout <<" 后面 " << "current-vertex: " << curr_vertex << ", read: " << read_index << ", write: " << write_index << ", degree: " << curr_degree << " 读到的边: "<< edges_[read_index] << " 写到的边： " << edges_[write_index]<<std::endl;
                             }
+#endif
                             if(read_index < new_positions[curr_vertex]) 
                                 edges_[read_index] = -1;
+#if DEBUG
                             if(curr_vertex==105153950||curr_vertex==105153951){
                                 std::cout <<" 最后面为-1 " << "current-vertex: " << curr_vertex << ", read: " << read_index << ", write: " << write_index << ", degree: " << curr_degree << " 读到的边: "<< edges_[read_index] << " 写到的边： " << edges_[write_index]<<std::endl;
                             }
+#endif
                             write_index--;
                             read_index--;
                         }                  
 
                         sync_vertices_[curr_vertex].index = new_positions[curr_vertex];  
                     }
+#if DEBUG
+                    fprintf(stderr, "[pma_spread] move loop done, free positions\n");
+                    fflush(stderr);
+#endif
                     free(new_positions);
                     new_positions = nullptr;
+#if DEBUG
+                    fprintf(stderr, "[pma_spread] recount_segment_total begin\n");
+                    fflush(stderr);
+#endif
                     recount_segment_total();
+#if DEBUG
+                    fprintf(stderr, "[pma_spread] leave\n");
+                    fflush(stderr);
+#endif
 
                 }
                 
                 void recount_segment_total() {
                     // count the size of each segment in the tree
-                    memset(segment_edges_total, 0, sizeof(int64_t)*segment_count*2);
+                    // fprintf(stderr,
+                    //         "[pma_recount] enter segment_count=%lu segment_size=%u nnodes=%u elem_capacity=%lu segment_total=%p sync_vertices=%p\n",
+                    //         (unsigned long)segment_count,
+                    //         segment_size,
+                    //         nnodes,
+                    //         (unsigned long)elem_capacity,
+                    //         (void *)segment_edges_total,
+                    //         (void *)sync_vertices_);
+                    // fflush(stderr);
+                    // if (segment_edges_total == nullptr ||
+                    //     sync_vertices_ == nullptr ||
+                    //     segment_count == 0 ||
+                    //     segment_size == 0) {
+                    //     fprintf(stderr,
+                    //             "[pma_recount] invalid state total=%p sync_vertices=%p segment_count=%lu segment_size=%u\n",
+                    //             (void *)segment_edges_total,
+                    //             (void *)sync_vertices_,
+                    //             (unsigned long)segment_count,
+                    //             segment_size);
+                    //     abort();
+                    // }
+                    memset(segment_edges_total, 0,
+                           sizeof(uint64_t) * segment_count * 2);
                     for (uint64_t i = 0; i < segment_count; i++){
-                        uint64_t next_starter = (i == (segment_count - 1)) ? (elem_capacity) : sync_vertices_[(i+1)*segment_size].index;
-                        uint64_t segment_total_p = next_starter - sync_vertices_[i*segment_size].index;
-                        uint32_t j = i + segment_count;  //tree leaves
+                        uint64_t seg_start_vertex = i * (uint64_t)segment_size;
+                        uint64_t next_vertex = (i + 1) * (uint64_t)segment_size;
+                        if (seg_start_vertex >= nnodes) {
+#if DEBUG
+                            fprintf(stderr,
+                                    "[pma_recount] skip empty segment i=%lu seg_start_vertex=%lu nnodes=%u\n",
+                                    (unsigned long)i,
+                                    (unsigned long)seg_start_vertex,
+                                    nnodes);
+#endif
+                            continue;
+                        }
+                        if (next_vertex > nnodes) {
+                            next_vertex = nnodes;
+                        }
+                        uint64_t next_starter = (i == (segment_count - 1) ||
+                                                 next_vertex >= nnodes)
+                                                ? elem_capacity
+                                                : sync_vertices_[next_vertex].index;
+                        uint64_t segment_start = sync_vertices_[seg_start_vertex].index;
+                        uint64_t segment_total_p = next_starter - segment_start;
+#if DEBUG
+                        if ((i % 100000U) == 0U ||
+                            i + 16U >= segment_count) {
+                            fprintf(stderr,
+                                    "[pma_recount] i=%lu seg_start_v=%lu next_v=%lu start=%lu next=%lu total_p=%lu\n",
+                                    (unsigned long)i,
+                                    (unsigned long)seg_start_vertex,
+                                    (unsigned long)next_vertex,
+                                    (unsigned long)segment_start,
+                                    (unsigned long)next_starter,
+                                    (unsigned long)segment_total_p);
+                            fflush(stderr);
+                        }
+#endif
+                        uint64_t j = i + segment_count;  //tree leaves
                         while (j > 0){
                             segment_edges_total[j] += segment_total_p;
                             j /= 2;
                         }
                     }
+#if DEBUG
+                    fprintf(stderr, "[pma_recount] leave\n");
+                    fflush(stderr);
+#endif
                 }
 
                 void recount_segment_total(index_t start_vertex, index_t end_vertex) {
@@ -542,12 +761,44 @@ namespace groute
 
                 uint64_t *calculate_positions_V1(uint32_t start_vertex, uint32_t end_vertex, uint64_t gaps, uint64_t total_degree) {
                     uint32_t size = end_vertex - start_vertex;
+#if DEBUG
+                    fprintf(stderr,
+                            "[pma_positions] enter start=%u end=%u size=%u gaps=%lu total_degree=%lu sync_vertices=%p\n",
+                            start_vertex,
+                            end_vertex,
+                            size,
+                            (unsigned long)gaps,
+                            (unsigned long)total_degree,
+                            (void *)sync_vertices_);
+                    fflush(stderr);
+#endif
                     uint64_t *new_index = (uint64_t *) calloc(size, sizeof(uint64_t));
+                    if (new_index == nullptr) {
+                        fprintf(stderr,
+                                "PMA calculate_positions_V1 failed to allocate %lu bytes for %u vertices\n",
+                                (unsigned long)(sizeof(uint64_t) * (uint64_t)size),
+                                size);
+                        abort();
+                    }
                     total_degree += size;
 
                     double index_d = sync_vertices_[start_vertex].index;
                     double step = ((double) gaps) / total_degree;  //per-edge step
                     for (uint32_t i = start_vertex; i < end_vertex; i++){
+#if DEBUG
+                        if ((i % 5000000U) == 0U ||
+                            i + 16U >= end_vertex ||
+                            i < 16U) {
+                            fprintf(stderr,
+                                    "[pma_positions] i=%u old_index=%lu degree=%lu index_d=%.3f step=%.9f\n",
+                                    i,
+                                    (unsigned long)sync_vertices_[i].index,
+                                    (unsigned long)sync_vertices_[i].degree,
+                                    index_d,
+                                    step);
+                            fflush(stderr);
+                        }
+#endif
                         new_index[i-start_vertex] = index_d;
                         // std::cout << index_d << " " << new_index[i-start_vertex] << " " << vertices_[i-1].index << " " << vertices_[i-1].degree << std::endl;
                         if(i > start_vertex) {
@@ -556,6 +807,13 @@ namespace groute
                         }
                         index_d += (sync_vertices_[i].degree + (step * (sync_vertices_[i].degree + 1)));
                     }
+#if DEBUG
+                    fprintf(stderr,
+                            "[pma_positions] leave first=%lu last=%lu\n",
+                            (unsigned long)new_index[0],
+                            (unsigned long)new_index[size - 1]);
+                    fflush(stderr);
+#endif
                     return new_index;
                 }
                 
@@ -1773,6 +2031,12 @@ namespace groute
                 host::PMAGraph &m_origin_graph;
                 dev::PMAGraph m_dev_mirror;
                 bool m_on_pinned_memory;
+                bool m_edges_on_mapped_host = false;
+                bool m_vertices_on_mapped_host = false;
+                bool m_sync_vertices_on_mapped_host = false;
+                bool m_edges_on_managed_memory = false;
+                bool m_vertices_on_managed_memory = false;
+                bool m_sync_vertices_on_managed_memory = false;
                 // WeightedDynT cache_g;
 
             public:
@@ -1874,7 +2138,7 @@ namespace groute
                     // seg_nedges = seg_nedges;
                     // uint64_t max_edges;
                     // max_edges = nedges * 2;
-                    if(FLAGS_hybrid != 0){
+                    if(FLAGS_hybrid != 0 && !FLAGS_cpu_oom_baseline && !FLAGS_oom_um){
     		            for(index_t i = 0; i < FLAGS_n_stream; i++){
     			             GROUTE_CUDA_CHECK(cudaMalloc(&m_dev_mirror.edge_dst_exp[i], seg_nedges * sizeof(index_t))); 
     		            }
@@ -1884,12 +2148,56 @@ namespace groute
                         GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_origin_graph.subgraph_edgedst, nedges/4 * sizeof(index_t), cudaHostRegisterMapped));
 		            }
 
-                    // GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_origin_graph.edges_, sizeof(index_t) * elem_capacity, cudaHostRegisterMapped));
-                    GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_origin_graph.edges_, sizeof(index_t) * elem_capacity_max, cudaHostRegisterMapped));
-                    GROUTE_CUDA_CHECK(cudaMalloc(&m_dev_mirror.vertices_, (nnodes + 1) * sizeof(host::vertex_element))); // malloc and copy +1 for the row_start's extra cell
-                    GROUTE_CUDA_CHECK(cudaMemcpy(m_dev_mirror.vertices_, m_origin_graph.vertices_, (nnodes + 1) * sizeof(host::vertex_element),cudaMemcpyHostToDevice));
-                    GROUTE_CUDA_CHECK(cudaMalloc(&m_dev_mirror.sync_vertices_, (nnodes + 1) * sizeof(host::vertex_sync_element))); // malloc and copy +1 for the row_start's extra cell
-                    GROUTE_CUDA_CHECK(cudaMemcpy(m_dev_mirror.sync_vertices_, m_origin_graph.sync_vertices_, (nnodes + 1) * sizeof(host::vertex_sync_element),cudaMemcpyHostToDevice));
+                    if (FLAGS_cpu_oom_baseline)
+                    {
+                        cudaError_t flag_error = cudaSetDeviceFlags(cudaDeviceMapHost);
+                        if (flag_error == cudaErrorSetOnActiveProcess)
+                        {
+                            cudaGetLastError();
+                        }
+                        else
+                        {
+                            GROUTE_CUDA_CHECK(flag_error);
+                        }
+                    }
+
+                    if (FLAGS_oom_um)
+                    {
+                        m_dev_mirror.edge_dst_zc = m_origin_graph.edges_;
+                        m_edges_on_managed_memory = true;
+                        m_dev_mirror.vertices_ = m_origin_graph.vertices_;
+                        m_dev_mirror.sync_vertices_ = m_origin_graph.sync_vertices_;
+                        m_vertices_on_managed_memory = true;
+                        m_sync_vertices_on_managed_memory = true;
+                    }
+                    else
+                    {
+                        // GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_origin_graph.edges_, sizeof(index_t) * elem_capacity, cudaHostRegisterMapped));
+                        GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_origin_graph.edges_, sizeof(index_t) * elem_capacity_max, cudaHostRegisterMapped));
+                        m_edges_on_mapped_host = true;
+                    }
+                    if (FLAGS_cpu_oom_baseline)
+                    {
+                        GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_origin_graph.vertices_,
+                                                           (nnodes + 1) * sizeof(host::vertex_element),
+                                                           cudaHostRegisterMapped));
+                        GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_origin_graph.sync_vertices_,
+                                                           (nnodes + 1) * sizeof(host::vertex_sync_element),
+                                                           cudaHostRegisterMapped));
+                        GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_dev_mirror.vertices_,
+                                                                   (void *)m_origin_graph.vertices_, 0));
+                        GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_dev_mirror.sync_vertices_,
+                                                                   (void *)m_origin_graph.sync_vertices_, 0));
+                        m_vertices_on_mapped_host = true;
+                        m_sync_vertices_on_mapped_host = true;
+                    }
+                    else if (!FLAGS_oom_um)
+                    {
+                        GROUTE_CUDA_CHECK(cudaMalloc(&m_dev_mirror.vertices_, (nnodes + 1) * sizeof(host::vertex_element))); // malloc and copy +1 for the row_start's extra cell
+                        GROUTE_CUDA_CHECK(cudaMemcpy(m_dev_mirror.vertices_, m_origin_graph.vertices_, (nnodes + 1) * sizeof(host::vertex_element),cudaMemcpyHostToDevice));
+                        GROUTE_CUDA_CHECK(cudaMalloc(&m_dev_mirror.sync_vertices_, (nnodes + 1) * sizeof(host::vertex_sync_element))); // malloc and copy +1 for the row_start's extra cell
+                        GROUTE_CUDA_CHECK(cudaMemcpy(m_dev_mirror.sync_vertices_, m_origin_graph.sync_vertices_, (nnodes + 1) * sizeof(host::vertex_sync_element),cudaMemcpyHostToDevice));
+                    }
                     // for (index_t i = 0; i < nnodes; i++){
                         
                     //     printf("vertices_:(%d)|%llu|%llu| \n", i, m_origin_graph.sync_vertices_[i].index
@@ -1922,23 +2230,40 @@ namespace groute
                 {
                     index_t nnodes;
                     m_dev_mirror.nnodes = nnodes = m_origin_graph.nnodes;
-                    GROUTE_CUDA_CHECK(
-                        cudaMemcpy(m_dev_mirror.sync_vertices_, m_origin_graph.sync_vertices_, (nnodes + 1) * sizeof(host::vertex_sync_element),
-                                   cudaMemcpyHostToDevice));
+                    if (!m_sync_vertices_on_mapped_host &&
+                        !m_sync_vertices_on_managed_memory)
+                    {
+                        GROUTE_CUDA_CHECK(
+                            cudaMemcpy(m_dev_mirror.sync_vertices_, m_origin_graph.sync_vertices_, (nnodes + 1) * sizeof(host::vertex_sync_element),
+                                       cudaMemcpyHostToDevice));
+                    }
                 }
 
                 void BackNode()
                 {
                     index_t nnodes;
                     m_dev_mirror.nnodes = nnodes = m_origin_graph.nnodes;
-                    GROUTE_CUDA_CHECK(
-                        cudaMemcpy(m_origin_graph.vertices_, m_dev_mirror.vertices_, (nnodes + 1) * sizeof(host::vertex_element),
-                                   cudaMemcpyDeviceToHost));
+                    if (!m_vertices_on_mapped_host &&
+                        !m_vertices_on_managed_memory)
+                    {
+                        GROUTE_CUDA_CHECK(
+                            cudaMemcpy(m_origin_graph.vertices_, m_dev_mirror.vertices_, (nnodes + 1) * sizeof(host::vertex_element),
+                                       cudaMemcpyDeviceToHost));
+                    }
                 }     
 
                 void AllocateDevMirror_edge_zero()
                 {
-                    GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_dev_mirror.edge_dst_zc, (void *)m_origin_graph.edges_, 0));
+                    if (m_edges_on_managed_memory)
+                    {
+                        m_dev_mirror.edge_dst_zc = m_origin_graph.edges_;
+                    }
+                    else
+                    {
+                        GROUTE_CUDA_CHECK(cudaHostGetDevicePointer(
+                                (void **)&m_dev_mirror.edge_dst_zc,
+                                (void *)m_origin_graph.edges_, 0));
+                    }
                 }
                 void AllocateDevMirror_weight_zero()
                 {
@@ -1967,8 +2292,47 @@ namespace groute
                 void DeallocateDevMirror()
                 {
                     // GROUTE_CUDA_CHECK(cudaFree(m_dev_mirror.row_start));
-                    GROUTE_CUDA_CHECK(cudaFree(m_dev_mirror.vertices_));
-                    GROUTE_CUDA_CHECK(cudaFree(m_dev_mirror.sync_vertices_));
+                    if (m_vertices_on_managed_memory)
+                    {
+                        GROUTE_CUDA_CHECK(cudaFree(m_origin_graph.vertices_));
+                        m_origin_graph.vertices_ = nullptr;
+                    }
+                    else if (m_vertices_on_mapped_host)
+                    {
+                        GROUTE_CUDA_CHECK(cudaHostUnregister((void *)m_origin_graph.vertices_));
+                    }
+                    else if (m_dev_mirror.vertices_ != nullptr)
+                    {
+                        GROUTE_CUDA_CHECK(cudaFree(m_dev_mirror.vertices_));
+                    }
+                    if (m_sync_vertices_on_managed_memory)
+                    {
+                        GROUTE_CUDA_CHECK(cudaFree(m_origin_graph.sync_vertices_));
+                        m_origin_graph.sync_vertices_ = nullptr;
+                    }
+                    else if (m_sync_vertices_on_mapped_host)
+                    {
+                        GROUTE_CUDA_CHECK(cudaHostUnregister((void *)m_origin_graph.sync_vertices_));
+                    }
+                    else if (m_dev_mirror.sync_vertices_ != nullptr)
+                    {
+                        GROUTE_CUDA_CHECK(cudaFree(m_dev_mirror.sync_vertices_));
+                    }
+                    if (m_edges_on_managed_memory)
+                    {
+                        GROUTE_CUDA_CHECK(cudaFree(m_origin_graph.edges_));
+                        m_origin_graph.edges_ = nullptr;
+                    }
+                    else if (m_edges_on_mapped_host)
+                    {
+                        GROUTE_CUDA_CHECK(cudaHostUnregister((void *)m_origin_graph.edges_));
+                    }
+                    m_edges_on_mapped_host = false;
+                    m_vertices_on_mapped_host = false;
+                    m_sync_vertices_on_mapped_host = false;
+                    m_edges_on_managed_memory = false;
+                    m_vertices_on_managed_memory = false;
+                    m_sync_vertices_on_managed_memory = false;
                     m_dev_mirror.sync_vertices_ = nullptr;
                     m_dev_mirror.vertices_ = nullptr;
                     m_dev_mirror.edges_ = nullptr;
@@ -2396,7 +2760,7 @@ namespace groute
                         GROUTE_CUDA_CHECK(cudaHostRegister((void *)m_edge_data, sizeof(T) * host_graph.elem_capacity, cudaHostRegisterMapped));
                         GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&m_dev_datum.data_ptr_zc, (void *)m_edge_data, 0));
   
-                     if(FLAGS_hybrid != 0){
+                     if(FLAGS_hybrid != 0 && !FLAGS_cpu_oom_baseline){
     			         for(index_t i = 0; i < FLAGS_n_stream; i++){
     			             GROUTE_CUDA_CHECK(cudaMalloc(&m_dev_datum.data_ptr_exp[i], edge_max * sizeof(T))); 
     			         }

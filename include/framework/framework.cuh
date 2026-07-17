@@ -8,15 +8,21 @@
 #define HYBRID_FRAMEWORK_H
 
 #include <functional>
+#include <algorithm>
 #include <map>
 #include <math.h>
 #include <thrust/device_ptr.h>
 #include <thrust/host_vector.h>
 #include <thrust/device_vector.h>
 #include <thread>
+#include <queue>
+#include <thrust/fill.h>
+#include <thrust/functional.h>
+#include <thrust/reduce.h>
 #include <thrust/sort.h>
 #include <cub/cub.cuh>
 #include <framework/common.h>
+#include <framework/cpu_gpu_split.cuh>
 #include <framework/variants/api.cuh>
 #include <framework/graph_datum.cuh>
 #include <framework/variants/common.cuh>
@@ -30,7 +36,8 @@
 #include "clion_cuda.cuh"
 #include <groute/rmat_util.h>
 #include "Loader.h"
-#include <unordered_set>
+#include <cstdint>
+#include <vector>
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 
@@ -52,6 +59,8 @@ DECLARE_double(edge_factor);
 DECLARE_string(updatefile);
 DECLARE_string(update_size);
 DECLARE_bool(weight);
+DECLARE_int32(cpu_sparse_threshold);
+DECLARE_int32(cpu_threads);
 
 namespace sepgraph {
     namespace engine {
@@ -86,29 +95,31 @@ namespace sepgraph {
         cudaDeviceProp m_dev_props;
 	    
             // Graph data
-            std::unique_ptr<utils::traversal::Context<Algo>> m_groute_context;
-            std::unique_ptr<groute::Stream> m_stream;
-            std::unique_ptr<groute::graphs::single::CSRGraphAllocator> m_csr_dev_graph_allocator;
-            std::unique_ptr<groute::graphs::single::PMAGraphAllocator> m_vcsr_dev_graph_allocator;
-            // std::unique_ptr<groute::graphs::single::PMAGraphAllocator> m_vcsr_dev_graph_allocator_update;
-            std::unique_ptr<groute::graphs::single::CSCGraphAllocator> m_csc_dev_graph_allocator;
+        std::unique_ptr<utils::traversal::Context<Algo>> m_groute_context;
+        std::unique_ptr<groute::Stream> m_stream;
+        std::unique_ptr<groute::graphs::single::CSRGraphAllocator> m_csr_dev_graph_allocator;
+        std::unique_ptr<groute::graphs::single::PMAGraphAllocator> m_vcsr_dev_graph_allocator;
+        // std::unique_ptr<groute::graphs::single::PMAGraphAllocator> m_vcsr_dev_graph_allocator_update;
+        std::unique_ptr<groute::graphs::single::CSCGraphAllocator> m_csc_dev_graph_allocator;
 
-            std::unique_ptr<AppImplDeviceObject> m_app_inst;
-            groute::Stream stream[64];
-            // App instance
-            std::unique_ptr<GraphDatum> m_graph_datum;
-            std::unique_ptr<Loader> m_load_update;
-            policy::TRunningInfo m_running_info;
-            TBuffer current_priority;  // put it into running info
-            PolicyDecisionMaker m_policy_decision_maker;
-            EngineOptions m_engine_options;
-            WEdge* added_edges_h=nullptr;
-            WEdge* added_edges_d=nullptr;
-            WEdge* del_edges_h=nullptr;
-            WEdge* del_edges_d=nullptr;
-            uint32_t* work_size_d = nullptr;
-            int type[1];
-            int *type_device=nullptr;
+        std::unique_ptr<AppImplDeviceObject> m_app_inst;
+        groute::Stream stream[64];
+        // App instance
+        std::unique_ptr<GraphDatum> m_graph_datum;
+        std::unique_ptr<Loader> m_load_update;
+        policy::TRunningInfo m_running_info;
+        TBuffer current_priority;  // put it into running info
+        PolicyDecisionMaker m_policy_decision_maker;
+        EngineOptions m_engine_options;
+        WEdge* added_edges_h=nullptr;
+        WEdge* added_edges_d=nullptr;
+        WEdge* del_edges_h=nullptr;
+        WEdge* del_edges_d=nullptr;
+        uint32_t* work_size_d = nullptr;
+        int type[1];
+        int *type_device=nullptr;
+        CpuGpuSplit<TValue, TBuffer> m_cpu_gpu_split;
+        index_t m_trace_batch = 0;
             //partition_information
             unsigned int partitions_csc;
             unsigned int* partition_offset_csc;
@@ -152,34 +163,27 @@ namespace sepgraph {
                 groute::Stream &stream_s = *m_stream;
                 const auto &work_source = groute::dev::WorkSourceRange<index_t>(0, graph_datum.nnodes); 
                 const auto &vcsr_graph = m_vcsr_dev_graph_allocator->DeviceObject();
-                const auto &hvcsr = m_vcsr_dev_graph_allocator->HostObject();
                 dim3 grid_dims, block_dims;
                 KernelSizing(grid_dims, block_dims, work_source.get_size());
-                Stopwatch sw_ch(true);
                 kernel::comp_hotness_pr<< < grid_dims, block_dims, 0, stream_s.cuda_stream >> > (app_inst,
                     vcsr_graph,
                     work_source,
                     graph_datum.m_node_buffer_datum,
                     graph_datum.d_hotness);
                 stream_s.Sync();
-                sw_ch.stop();
-                LOG("comp_hotness time: %f ms (excluded)\n", sw_ch.ms());
                 graph_datum.sort_vtx_by_hotness();
                 // graph_datum.CompareDeviceResult();
-                Stopwatch extrac(true);
                 kernel::extract_vtx_degree<< < grid_dims, block_dims, 0, stream_s.cuda_stream >> > (app_inst,
                     vcsr_graph,
                     work_source,
                     graph_datum.d_id,
                     graph_datum.d_v);
                 stream_s.Sync();
-                extrac.stop();
                 kernel::reset_hotness<< < grid_dims, block_dims, 0, stream_s.cuda_stream >> > (app_inst,
                     vcsr_graph,
                     work_source,
                     graph_datum.d_hotness);
                     stream_s.Sync();
-                LOG("extract degree time: %f ms (excluded)\n", extrac.ms());
                 cudaDeviceSynchronize();
             }
 
@@ -189,36 +193,28 @@ namespace sepgraph {
                 groute::Stream &stream_s = *m_stream;
                 const auto &work_source = groute::dev::WorkSourceRange<index_t>(0, graph_datum.nnodes); 
                 const auto &vcsr_graph = m_vcsr_dev_graph_allocator->DeviceObject();
-                const auto &hvcsr = m_vcsr_dev_graph_allocator->HostObject();
                 dim3 grid_dims, block_dims;
                 KernelSizing(grid_dims, block_dims, work_source.get_size());
-                Stopwatch sw_ch(true);
                 kernel::comp_hotness_sssp<< < grid_dims, block_dims, 0, stream_s.cuda_stream >> > (app_inst,
                     vcsr_graph,
                     work_source,
                     graph_datum.m_node_buffer_datum,
                     graph_datum.d_hotness);
                 stream_s.Sync();
-                sw_ch.stop();
-                LOG("comp_hotness time: %f ms (excluded)\n", sw_ch.ms());
                 graph_datum.sort_vtx_by_hotness();
-                LOG("sort vtx ms (excluded)\n");
                 cudaDeviceSynchronize();
                 // graph_datum.CompareDeviceResult();
-                Stopwatch extrac(true);
                 kernel::extract_vtx_degree<< < grid_dims, block_dims, 0, stream_s.cuda_stream >> > (app_inst,
                     vcsr_graph,
                     work_source,
                     graph_datum.d_id,
                     graph_datum.d_v);
                 stream_s.Sync();
-                extrac.stop();
                 kernel::reset_hotness<< < grid_dims, block_dims, 0, stream_s.cuda_stream >> > (app_inst,
                     vcsr_graph,
                     work_source,
                     graph_datum.d_hotness);
                     stream_s.Sync();
-                LOG("extract degree time: %f ms (excluded)\n", extrac.ms());
                 cudaDeviceSynchronize();
             }
 
@@ -226,16 +222,12 @@ namespace sepgraph {
                 GraphDatum &graph_datum = *m_graph_datum;
                 auto &app_inst = *m_app_inst;
                 groute::Stream &stream_s = *m_stream;
-                Stopwatch extrac(true);
                 graph_datum.ensure_candidate_vertex();
-                extrac.stop();
-                LOG("candidate v time: %f ms (excluded)\n", extrac.ms());
                 const auto &work_source = groute::dev::WorkSourceRange<index_t>(0, graph_datum.nnodes); 
                 const auto &vcsr_graph = m_vcsr_dev_graph_allocator->DeviceObject();
                 // const auto &hvcsr = m_vcsr_dev_graph_allocator->HostObject();
                 dim3 grid_dims, block_dims;
                 KernelSizing(grid_dims, block_dims, work_source.get_size());
-                     Stopwatch search_rebuild(true);   
                 kernel::search_batch<< < grid_dims, block_dims, 0, stream_s.cuda_stream >> > (app_inst,
                 vcsr_graph,
                 work_source,
@@ -243,16 +235,12 @@ namespace sepgraph {
                 graph_datum.d_sum,
                 graph_datum.d_id.Current());
                 stream_s.Sync();
-                search_rebuild.stop();
-                LOG("search_rebuild v time: %f ms (excluded)\n", search_rebuild.ms());
                 cudaDeviceSynchronize();         
             }
 
-            void LoadCache(){
+            double LoadCache(){
                 auto &app_inst = *m_app_inst;
                 GraphDatum &graph_datum = *m_graph_datum;
-                Loader &load_update = *m_load_update;
-                groute::Stream &stream_s = *m_stream;
                 auto &vcsr_graph = m_vcsr_dev_graph_allocator->DeviceObject();
                 AlgoVariant next_policy[FLAGS_SEGMENT];
                 for(index_t i = 0; i < FLAGS_SEGMENT; i++){
@@ -275,7 +263,7 @@ namespace sepgraph {
                 ExecutePolicy_MF_topo(next_policy);
                 cudaDeviceSynchronize();
                 sw_load.stop();
-                LOG("加载缓存数据时间  : %f ms \n",sw_load.ms());
+                return sw_load.ms();
             }
 
             void ExecutePolicy_MF_topo(AlgoVariant *algo_variant) {
@@ -366,16 +354,12 @@ namespace sepgraph {
 
         // m_csr_dev_graph_allocator = std::unique_ptr<groute::graphs::single::CSRGraphAllocator>(
         //     new groute::graphs::single::CSRGraphAllocator(csr_graph,seg_nedges_csr_max));
-        LOG("seg_nedges_csr_max = %d\n",seg_nedges_csr_max);
         m_vcsr_dev_graph_allocator = std::unique_ptr<groute::graphs::single::PMAGraphAllocator>(new groute::graphs::single::PMAGraphAllocator(vcsr_graph,seg_nedges_csr_max));
 
         m_graph_datum = std::unique_ptr<GraphDatum>(new GraphDatum(vcsr_graph,seg_nedges_csr_max,nnodes_num));
-
         sw_load.stop();
 
         m_running_info.time_load_graph = sw_load.ms();
-
-        LOG("Load graph time: %f ms (excluded)\n", sw_load.ms());
 
         m_running_info.nnodes = m_groute_context->nvtxs;
         m_running_info.nedges = m_groute_context->nedges;
@@ -435,7 +419,6 @@ namespace sepgraph {
 
             sw_init.stop();
 
-            LOG("InitGraph: %f ms (excluded)\n", sw_init.ms());	
         }
 
         void SaveToJson() {
@@ -546,7 +529,7 @@ namespace sepgraph {
             }
 
             //traditional graph processing
-            void Start(index_t priority_detal = 0) {
+            double Start(index_t priority_detal = 0) {
                 
                 GraphDatum &graph_datum = *m_graph_datum;
                 graph_datum.priority_detal = priority_detal;
@@ -580,214 +563,30 @@ namespace sepgraph {
                 }
                sw_total.stop();
                m_running_info.time_total = sw_total.ms();
-               LOG("Iterate all time: %f ms (excluded)\n", sw_total.ms());
+               return m_running_info.time_total;
             }
 
             void PrintCacheL1(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                graph_datum.GatherCacheL1();
             }
 
             void PrintCacheL3(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                graph_datum.GatherCacheL3();
             }
             void PrintCacheNode_verify(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                //把缓存边数据拷贝回CPU，获得host_cache
-                graph_datum.GatherCacheL1();
-                //把缓存点索引拷贝回CPU获得vertices_【node】.virtual_start
-                m_vcsr_dev_graph_allocator->BackNode();
-                LOG("--------Verify cache index----------\n");
-                const auto &vcsr_graph = m_vcsr_dev_graph_allocator->HostObject();
-                uint64_t num_of_dst = 0;
-                for(index_t i = 0; i<vcsr_graph.nnodes; i++){
-                    if(vcsr_graph.vertices_[i].cache){
-                        uint64_t start_h = vcsr_graph.sync_vertices_[i].index;
-                        uint32_t hot_deg = vcsr_graph.sync_vertices_[i].degree;
-                        uint64_t start_d = vcsr_graph.vertices_[i].virtual_start;
-                        uint32_t dev_deg = vcsr_graph.vertices_[i].virtual_degree;
-                        uint64_t size = vcsr_graph.vertices_[i].virtual_degree+vcsr_graph.vertices_[i].virtual_start;
-                        // printf("vtx %d h_0 %d  h_1 %d h_2 %d h_3 %d\n",i,vcsr_graph.vertices_[i].hotness[0],vcsr_graph.vertices_[i].hotness[1],vcsr_graph.vertices_[i].hotness[2],vcsr_graph.vertices_[i].hotness[3]);
-                        // for(auto j = 0; j<  dev_deg ;j++){
-                        //     printf("src %d cache_dst %d  ",i,graph_datum.host_cache[start_d+j]);
-                        //     printf("hot_dst %d\n",vcsr_graph.edges_[start_h+j]);
-                                
-                        // }
-                        if(size>=graph_datum.num_of_cache){
-                            printf("node %d d_start %d size %d\n",i,start_d,dev_deg);
-                        }
-                        if(start_d>=graph_datum.num_of_cache){
-                            printf("node %d d_start  %d\n",i,start_d);
-                        }
-                        if(hot_deg!=dev_deg)LOG("%d h_deg %d d_deg %d\n",i,vcsr_graph.sync_vertices_[i].degree,vcsr_graph.vertices_[i].virtual_degree);
-                        for(auto j = 0; j<  vcsr_graph.sync_vertices_[i].degree ;j++){
-                            if(vcsr_graph.edges_[start_h+j]!=graph_datum.host_cache[start_d+j]){
-                                printf("src %d cache_dst %d  ",i,graph_datum.host_cache[start_d+j]);
-                                printf("hot_dst %d\n",vcsr_graph.edges_[start_h+j]);
-                                
-                            }
-                        }
-                    }
-                }
-                printf("dst为-1的边数量 %d\n",num_of_dst);
-                LOG("--------Verify Passed----------\n");
-                // m_vcsr_dev_graph_allocator->BackNodeToD();
             }
 
             void PrintCacheNode_verify_L3(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                //把缓存边数据拷贝回CPU，获得host_cache
-                graph_datum.GatherCacheL3();
-                //把缓存点索引拷贝回CPU获得vertices_【node】.virtual_start
-                m_vcsr_dev_graph_allocator->BackNode();
-                LOG("--------Verify cache index----------\n");
-                const auto &vcsr_graph = m_vcsr_dev_graph_allocator->HostObject();
-                uint64_t num_of_dst = 0;
-                for(index_t i = 0; i<vcsr_graph.nnodes; i++){
-                    if(vcsr_graph.vertices_[i].cache){
-                        uint64_t start_h = vcsr_graph.sync_vertices_[i].index;
-                        uint32_t hot_deg = vcsr_graph.sync_vertices_[i].degree;
-                        uint64_t start_d = vcsr_graph.vertices_[i].third_start;
-                        uint32_t dev_deg = vcsr_graph.vertices_[i].third_degree;
-                        uint64_t size = start_d+dev_deg;
-                        // printf("vtx %d h_0 %d  h_1 %d h_2 %d h_3 %d\n",i,vcsr_graph.vertices_[i].hotness[0],vcsr_graph.vertices_[i].hotness[1],vcsr_graph.vertices_[i].hotness[2],vcsr_graph.vertices_[i].hotness[3]);
-                        // for(auto j = 0; j<  dev_deg ;j++){
-                        //     printf("src %d cache_dst %d  ",i,graph_datum.host_cache[start_d+j]);
-                        //     printf("hot_dst %d\n",vcsr_graph.edges_[start_h+j]);
-                                
-                        // }
-                        if(size>=graph_datum.num_of_cache){
-                            printf("node %d d_start %d size %d\n",i,start_d,dev_deg);
-                        }
-                        if(start_d>=graph_datum.num_of_cache){
-                            printf("node %d d_start  %d\n",i,start_d);
-                        }
-                        if(hot_deg!=dev_deg)LOG("%d h_deg %d d_deg %d\n",i,hot_deg,dev_deg);
-                        for(auto j = 0; j<  vcsr_graph.sync_vertices_[i].degree ;j++){
-                            if(vcsr_graph.edges_[start_h+j]!=graph_datum.host_cache_l3[start_d+j]){
-                                printf("src %d cache_dst %d  ",i,graph_datum.host_cache_l3[start_d+j]);
-                                printf("hot_dst %d\n",vcsr_graph.edges_[start_h+j]);
-                                
-                            }
-                        }
-                    }
-                }
-                printf("dst为-1的边数量 %d\n",num_of_dst);
-                LOG("--------Verify Passed----------\n");
-                // m_vcsr_dev_graph_allocator->BackNodeToD();
             }
 
             void Compare_to_cache(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                graph_datum.GatherCacheL3();
-                graph_datum.GatherCacheL1();
-                for(uint64_t j =0; j < graph_datum.num_of_cache;j++){
-                    if(graph_datum.host_cache[j]!=graph_datum.host_cache_l3[j]){
-                        printf("err %d -> %d\n",graph_datum.host_cache[j],graph_datum.host_cache_l3[j]);
-                    }
-                }
             }
 
             void PrintCacheNode(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                //把缓存边数据拷贝回CPU，获得host_cache
-                graph_datum.GatherCacheL1();
-                //把缓存点索引拷贝回CPU获得vertices_【node】.virtual_start
-                m_vcsr_dev_graph_allocator->BackNode();
-                LOG("--------Verify cache index----------\n");
-                const auto &vcsr_graph = m_vcsr_dev_graph_allocator->HostObject();
-                uint64_t num_of_dst = 0;
-                for(index_t i = 0; i<vcsr_graph.nnodes; i++){
-                    for(auto k = 0; k<  vcsr_graph.sync_vertices_[i].degree ;k++){
-                        if(vcsr_graph.edges_[vcsr_graph.sync_vertices_[i].index+k]==-1) {
-                            printf("wrong src %d dst %d\n",i,vcsr_graph.edges_[vcsr_graph.sync_vertices_[i].index+k]);
-                            num_of_dst++;}
-                    }
-                    if(vcsr_graph.vertices_[i].cache){
-                        
-                        uint64_t start_h = vcsr_graph.sync_vertices_[i].index;
-                        uint32_t hot_deg = vcsr_graph.sync_vertices_[i].degree;
-                        uint64_t start_d = vcsr_graph.vertices_[i].virtual_start;
-                        uint32_t dev_deg = vcsr_graph.vertices_[i].virtual_degree;
-                        uint64_t size = vcsr_graph.vertices_[i].virtual_degree+vcsr_graph.vertices_[i].virtual_start;
-                        printf("node %d gpu index  %d gpu deg %d\n",i,start_d,dev_deg);
-                        printf("node %d cpu index  %d cpu deg %d\n",i,start_h,hot_deg);
-                        for(auto j = 0; j<  dev_deg ;j++){
-                            printf("src %d cache_dst %d  ",i,graph_datum.host_cache[start_d+j]);
-                            printf("hot_dst %d\n",vcsr_graph.edges_[start_h+j]);
-                                
-                        }
-                        if(size>=graph_datum.num_of_cache){
-                            printf("node %d d_start %d size %d\n",i,start_d,dev_deg);
-                        }
-                        if(start_d>=graph_datum.num_of_cache){
-                            printf("node %d d_start  %d\n",i,start_d);
-                        }
-                        if(hot_deg!=dev_deg)LOG("%d h_deg %d d_deg %d\n",i,vcsr_graph.sync_vertices_[i].degree,vcsr_graph.vertices_[i].virtual_degree);
-                        for(auto j = 0; j<  vcsr_graph.sync_vertices_[i].degree ;j++){
-                            if(vcsr_graph.edges_[start_h+j]!=graph_datum.host_cache[start_d+j]){
-                                printf("src %d cache_dst %d  ",i,graph_datum.host_cache[start_d+j]);
-                                printf("hot_dst %d\n",vcsr_graph.edges_[start_h+j]);
-                                
-                            }
-                        }
-                    }
-                }
-                printf("dst为-1的边数量 %d\n",num_of_dst);
-                LOG("--------Verify Passed----------\n");
-                // m_vcsr_dev_graph_allocator->BackNodeToD();
             }
 
             void PrintCacheNode_v2(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                // graph_datum.GatherCacheL1();
-                // Stopwatch watch(true);
-                m_vcsr_dev_graph_allocator->BackNode();
-                const auto &vcsr_graph = m_vcsr_dev_graph_allocator->HostObject();
-                uint64_t cache_edges = 0;
-                uint32_t nodes = 0;
-                for(index_t i = 0; i<vcsr_graph.nnodes; i++){
-                    if(vcsr_graph.vertices_[i].cache){
-                        auto start_h = vcsr_graph.vertices_[i].virtual_start;
-                        auto hot_deg = vcsr_graph.vertices_[i].virtual_degree;
-                        cache_edges+=hot_deg;
-                        nodes++;
-                    }
-                }
-                printf("actually L1 cache nnodes %d  nedges %d\n",nodes,cache_edges);
-                // watch.stop();
-                // printf("printcache time %f\n",watch.ms());
-                // m_vcsr_dev_graph_allocator->BackNodeToD();
             }
 
             void PrintCacheNode_L3(){
-                GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                // graph_datum.GatherCacheL1();
-                // Stopwatch watch(true);
-                m_vcsr_dev_graph_allocator->BackNode();
-                const auto &vcsr_graph = m_vcsr_dev_graph_allocator->HostObject();
-                uint64_t cache_edges = 0;
-                uint32_t nodes = 0;
-                for(index_t i = 0; i<vcsr_graph.nnodes; i++){
-                    if(vcsr_graph.vertices_[i].cache){
-                        auto start_h = vcsr_graph.vertices_[i].third_start;
-                        auto hot_deg = vcsr_graph.vertices_[i].third_degree;
-                        cache_edges+=hot_deg;
-                        nodes++;
-                    }
-                }
-                printf("actually L3 cache nnodes %d  nedges %d\n",nodes,cache_edges);
-                // watch.stop();
-                // printf("printcache time %f\n",watch.ms());
-                // m_vcsr_dev_graph_allocator->BackNodeToD();
             }
 
             const groute::graphs::host::CSRGraph &CSRGraph() const {
@@ -840,9 +639,45 @@ namespace sepgraph {
                      stream[stream_idx].Sync();
                }
                sw_execution.stop();
-               LOG("part add edge time: %f ms (excluded)\n", sw_execution.ms());
             //    sw_round.stop();
 
+            }
+
+            void ExecutePolicy_DeltaNoPost(AlgoVariant *algo_variant) {
+                auto &app_inst = *m_app_inst;
+                GraphDatum &graph_datum = *m_graph_datum;
+                bool zcflag = true;
+                m_vcsr_dev_graph_allocator->AllocateDevMirror_Edge_Zero();
+                uint64_t seg_sedge_csr, seg_nedges_csr;
+                index_t seg_snode, seg_enode;
+                m_groute_context->segment_ct = FLAGS_SEGMENT;
+                index_t stream_id;
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    seg_snode = m_groute_context->seg_snode[seg_idx];
+                    seg_enode = m_groute_context->seg_enode[seg_idx];
+                    seg_sedge_csr = m_groute_context->seg_sedge_csr[seg_idx];
+                    seg_nedges_csr = m_groute_context->seg_nedge_csr[seg_idx];
+                    stream_id = seg_idx % FLAGS_n_stream;
+
+                    const auto &vcsr_graph = m_vcsr_dev_graph_allocator->DeviceObject();
+                    if (algo_variant[seg_idx] == AlgoVariant::Zero_Copy) {
+                        m_vcsr_dev_graph_allocator->SwitchZC();
+                        zcflag = true;
+                        RunSyncPushDDB_Delta(app_inst,
+                                             seg_snode,
+                                             seg_enode,
+                                             seg_sedge_csr,
+                                             seg_idx,
+                                             zcflag,
+                                             vcsr_graph,
+                                             graph_datum,
+                                             m_engine_options,
+                                             stream[stream_id]);
+                    }
+                }
+                for (index_t stream_idx = 0; stream_idx < FLAGS_n_stream; stream_idx++) {
+                    stream[stream_idx].Sync();
+                }
             }
 
             //memory free policy for gpu incremental graph processing
@@ -954,7 +789,6 @@ namespace sepgraph {
                      stream[stream_idx].Sync();
                }
                 sw_execution.stop();
-               LOG("flush cache(compact time): %f ms (excluded)\n", sw_execution.ms());
             }
 
 
@@ -972,10 +806,203 @@ namespace sepgraph {
                 GROUTE_CUDA_CHECK(cudaHostRegister((void *)this->type, sizeof(int) * 2, cudaHostRegisterMapped));
             }
 
-            void add_edge(std::pair<index_t,index_t>& local_begin,index_t& NumOfSnapShots){
-                Loader &load_update = *m_load_update;
+            double add_edge(std::pair<index_t,index_t>& local_begin,index_t& NumOfSnapShots){
+                return update_tree_add(local_begin,NumOfSnapShots);
+            }
 
-                update_tree_add(local_begin,NumOfSnapShots);
+            uint32_t GetUpdateBatchAddSize(index_t batch) const {
+                if (!m_load_update ||
+                    batch >= static_cast<index_t>(m_load_update->m_batch_size.size())) {
+                    return 0;
+                }
+                return m_load_update->m_batch_size[batch].first;
+            }
+
+            uint32_t GetUpdateBatchDelSize(index_t batch) const {
+                if (!m_load_update ||
+                    batch >= static_cast<index_t>(m_load_update->m_batch_size.size())) {
+                    return 0;
+                }
+                return m_load_update->m_batch_size[batch].second;
+            }
+
+            void ResetGpuSplitFrontier() {
+                m_cpu_gpu_split.ClearFrontiers();
+            }
+
+            index_t FindGpuSplitSegment(index_t node) {
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    if (node >= m_groute_context->seg_snode[seg_idx] &&
+                        node < m_groute_context->seg_enode[seg_idx]) {
+                        return seg_idx;
+                    }
+                }
+                return FLAGS_SEGMENT;
+            }
+
+            double LoadGpuSplitFrontierToWorklists() {
+                GraphDatum &graph_datum = *m_graph_datum;
+                const auto &gpu_frontier = m_cpu_gpu_split.gpu_frontier();
+
+                std::vector<std::vector<index_t> > frontier_by_segment(FLAGS_SEGMENT);
+                for (index_t node : gpu_frontier) {
+                    index_t seg_idx = FindGpuSplitSegment(node);
+                    if (seg_idx < FLAGS_SEGMENT) {
+                        frontier_by_segment[seg_idx].push_back(node);
+                    }
+                }
+
+                Stopwatch sw_load(true);
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    index_t stream_id = seg_idx % FLAGS_n_stream;
+                    uint32_t count =
+                            static_cast<uint32_t>(frontier_by_segment[seg_idx].size());
+                    graph_datum.m_wl_array_in_seg[seg_idx].ResetAsync(stream[stream_id].cuda_stream);
+                    if (count > 0) {
+                        GROUTE_CUDA_CHECK(cudaMemcpyAsync(
+                                graph_datum.m_wl_array_in_seg[seg_idx].GetDeviceDataPtr(),
+                                frontier_by_segment[seg_idx].data(),
+                                sizeof(index_t) * count,
+                                cudaMemcpyHostToDevice,
+                                stream[stream_id].cuda_stream));
+                    }
+                    graph_datum.m_wl_array_in_seg[seg_idx].SetLength(stream[stream_id], count);
+                    graph_datum.seg_active_num[seg_idx] = count;
+                    m_running_info.input_active_count_seg[seg_idx] = count;
+                }
+                for (index_t stream_idx = 0; stream_idx < FLAGS_n_stream; stream_idx++) {
+                    stream[stream_idx].Sync();
+                }
+                sw_load.stop();
+                return sw_load.ms();
+            }
+
+            uint64_t CurrentActiveVertexCount() const {
+                uint64_t active_vertex_count = 0;
+                for (index_t seg_id = 0; seg_id < FLAGS_SEGMENT; seg_id++) {
+                    active_vertex_count += static_cast<uint64_t>(
+                            m_running_info.input_active_count_seg[seg_id]);
+                }
+                return active_vertex_count;
+            }
+
+
+            SplitFrontierStats BuildCpuGpuSplitFrontiersFromActiveWorklists(
+                    int degree_threshold) {
+                GraphDatum &graph_datum = *m_graph_datum;
+                std::vector<index_t> active_frontier;
+                std::vector<index_t> segment_frontier;
+
+                Stopwatch sw_copy(true);
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    index_t stream_id = seg_idx % FLAGS_n_stream;
+                    uint32_t count = graph_datum.m_wl_array_in_seg[seg_idx].GetCount(
+                            stream[stream_id]);
+                    if (count == 0) continue;
+
+                    segment_frontier.resize(count);
+                    GROUTE_CUDA_CHECK(cudaMemcpyAsync(
+                            segment_frontier.data(),
+                            graph_datum.m_wl_array_in_seg[seg_idx].GetDeviceDataPtr(),
+                            sizeof(index_t) * count,
+                            cudaMemcpyDeviceToHost,
+                            stream[stream_id].cuda_stream));
+                    stream[stream_id].Sync();
+                    active_frontier.insert(active_frontier.end(),
+                                           segment_frontier.begin(),
+                                           segment_frontier.end());
+                }
+                sw_copy.stop();
+
+                SplitFrontierStats result = m_cpu_gpu_split.BuildActive(
+                        m_vcsr_dev_graph_allocator->m_origin_graph,
+                        graph_datum.m_node_value_host,
+                        graph_datum.m_node_buffer_host,
+                        graph_datum.nnodes,
+                        static_cast<uint32_t>(degree_threshold),
+                        active_frontier);
+                result.build_time_ms += sw_copy.ms();
+                return result;
+            }
+
+            size_t CpuSplitThreadCount() const {
+                return FLAGS_cpu_threads > 0
+                        ? static_cast<size_t>(FLAGS_cpu_threads)
+                        : std::max(1u, std::thread::hardware_concurrency());
+            }
+
+            uint64_t ExecuteCpuGpuSplitDeltaRound(AlgoVariant *next_policy) {
+                GraphDatum &graph_datum = *m_graph_datum;
+                SplitFrontierStats split =
+                        BuildCpuGpuSplitFrontiersFromActiveWorklists(
+                                FLAGS_cpu_sparse_threshold);
+                if (split.input_vertices == 0) return 0;
+
+                LoadGpuSplitFrontierToWorklists();
+                m_cpu_gpu_split.ResetCandidates(graph_datum.nnodes);
+                std::thread cpu_worker([&]() {
+                    m_cpu_gpu_split.Relax(
+                            m_vcsr_dev_graph_allocator->m_origin_graph,
+                            graph_datum.m_node_value_host,
+                            graph_datum.nnodes,
+                            static_cast<uint32_t>(FLAGS_cpu_sparse_threshold),
+                            true,
+                            CpuSplitThreadCount());
+                });
+                ExecutePolicy_DeltaNoPost(next_policy);
+                cpu_worker.join();
+
+                m_cpu_gpu_split.Merge(graph_datum.m_node_parent_host,
+                                      graph_datum.m_node_buffer_host,
+                                      graph_datum.nnodes);
+                SyncSplitGpuStreams();
+                ResetGpuSplitFrontier();
+                RebuildActiveWorklistsAndCounts();
+                return CurrentActiveVertexCount();
+            }
+
+            void SyncSplitGpuStreams() {
+                for (index_t stream_idx = 0; stream_idx < FLAGS_n_stream; stream_idx++) {
+                    stream[stream_idx].Sync();
+                }
+            }
+
+
+            double RebuildActiveWorklistsAndCounts() {
+                auto &app_inst = *m_app_inst;
+                GraphDatum &graph_datum = *m_graph_datum;
+                index_t seg_snode, seg_enode;
+
+                Stopwatch sw_rebuild(true);
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    index_t stream_id = seg_idx % FLAGS_n_stream;
+                    seg_snode = m_groute_context->seg_snode[seg_idx];
+                    seg_enode = m_groute_context->seg_enode[seg_idx];
+                    RebuildArrayWorklist(app_inst,
+                                         graph_datum,
+                                         stream[stream_id],
+                                         seg_snode,
+                                         seg_enode - seg_snode,
+                                         seg_idx);
+                }
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    index_t stream_id = seg_idx % FLAGS_n_stream;
+                    index_t active_count =
+                            graph_datum.m_wl_array_in_seg[seg_idx].GetCount(stream[stream_id]);
+                    graph_datum.seg_active_num[seg_idx] = active_count;
+                    m_running_info.input_active_count_seg[seg_idx] = active_count;
+                }
+                sw_rebuild.stop();
+                return sw_rebuild.ms();
+            }
+
+            bool SplitConverged() const {
+                for (index_t seg_id = 0; seg_id < FLAGS_SEGMENT; seg_id++) {
+                    if (m_running_info.input_active_count_seg[seg_id] != 0) {
+                        return false;
+                    }
+                }
+                return true;
             }
 
             void compute_hot_vertices(){
@@ -1022,8 +1049,7 @@ namespace sepgraph {
                 }
             }
 
-            void del_edge(std::pair<index_t,index_t>& local_begin,index_t& NumOfSnapShots){
-                LOG("----------Batch: %d---------\n",NumOfSnapShots);
+            double del_edge(std::pair<index_t,index_t>& local_begin,index_t& NumOfSnapShots){
                 Loader &load_update = *m_load_update;
                 groute::graphs::host::PMAGraph &vcsr_graph  = m_vcsr_dev_graph_allocator->m_origin_graph;
                 index_t size = load_update.m_batch_size[NumOfSnapShots].second;
@@ -1034,7 +1060,7 @@ namespace sepgraph {
                     this->del_edges_h[i].v = dst_del;
                     this->del_edges_h[i].w = (src_del+dst_del)%128+1;
                 }
-                update_tree_del(local_begin,NumOfSnapShots);
+                return update_tree_del(local_begin,NumOfSnapShots);
             }
 
             void read_del(std::pair<index_t,index_t> &local_begin,index_t &NumOfSnapShots){
@@ -1059,8 +1085,6 @@ namespace sepgraph {
                 work_size[0] = start;
                 work_size[1] = size;
                 // LOG("DEBUG pr 1.3.1 \n");
-                LOG("del start %d \n",work_size[0]);
-                LOG("del size %d \n",work_size[1]);
                 GROUTE_CUDA_CHECK(cudaHostGetDevicePointer((void **)&(this->del_edges_d), (void *)(this->del_edges_h), 0));
                 GROUTE_CUDA_CHECK(cudaMemcpy(this->work_size_d, &work_size[0], 2 * sizeof(uint32_t),cudaMemcpyHostToDevice));
                 // LOG("DEBUG pr 1.3.2 \n");
@@ -1137,32 +1161,10 @@ namespace sepgraph {
                 for(index_t i = 0; i < FLAGS_SEGMENT; i++){
                     next_policy[i] = m_policy_decision_maker.GetInitPolicy();
                 }
-                // LOG("cancel: -----------2-----\n");
-                // PrintCacheNode();
                 Stopwatch sw_execution(true);
                 ExecutePolicy_MF(next_policy,type_device);
-                // GatherTransfer();
                 count();
                 sw_execution.stop();
-                LOG("取消时间: %f ms (excluded)\n", sw_execution.ms());
-                // PrintCacheNode();
-
-                // printf("---------------for cache------------------\n");
-                // for(index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++){
-                //     stream_id = seg_idx % FLAGS_n_stream;
-                //     seg_snode = m_groute_context->seg_snode[seg_idx];
-                //     seg_enode = m_groute_context->seg_enode[seg_idx];  
-                //         RebuildWorklist_AllVertices(app_inst,
-                //         graph_datum,
-                //         stream[stream_id],seg_snode,seg_enode - seg_snode,seg_idx);
-                // }
-
-                // for(index_t stream_idx = 0; stream_idx < FLAGS_n_stream ; stream_idx++){
-                //     stream[stream_idx].Sync();
-                // }
-                // ExecutePolicy_MF_Cache(next_policy,type_device);
-                 
-               
             }
             void ResetCacheMiss(){
                 GraphDatum &graph_datum = *m_graph_datum;
@@ -1192,34 +1194,28 @@ namespace sepgraph {
                 graph_datum.Resettransfer();
             }
 
-            void GatherCacheMiss(){
+            uint64_t GatherCacheMiss(){
                 GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                auto &vcsr_graph = m_vcsr_dev_graph_allocator->HostObject();
                 graph_datum.GatherCacheMiss();
                 uint64_t cache_miss =0;
-                // UINT64_MAX
-                for(index_t i=0;i<vcsr_graph.nnodes;i++){
+                for(index_t i=0;i<graph_datum.nnodes;i++){
                     cache_miss += graph_datum.count_cpu[i];
                     graph_datum.count_cpu[i] = 0;
                 }
-                printf("缓存未命中数量 %llu\n",cache_miss);
                 ResetCacheMiss();
+                return cache_miss;
             }
 
-            void GatherTransfer(){
+            uint64_t GatherTransfer(){
                 GraphDatum &graph_datum = *m_graph_datum;
-                groute::Stream &stream_s = *m_stream;
-                auto &vcsr_graph = m_vcsr_dev_graph_allocator->HostObject();
                 graph_datum.Gathertransfer();
-                uint64_t transfer =0;
-                // UINT64_MAX
-                for(index_t i=0;i<vcsr_graph.nnodes;i++){
+                uint64_t transfer = 0;
+                for(index_t i=0;i<graph_datum.nnodes;i++){
                     transfer += graph_datum.total_act[i];
                     graph_datum.total_act[i] = 0;
                 }
-                printf("传输总量 %llu\n",transfer);
-                Resettransfer();;
+                Resettransfer();
+                return transfer;
             }
             void Compensate(std::pair<index_t,index_t>& local_begin,index_t& NumOfSnapShots){
                 auto &app_inst = *m_app_inst;
@@ -1292,8 +1288,6 @@ namespace sepgraph {
                 }
                 // sw_execution.stop();
 
-                LOG("迭代时间: %f ms (excluded)\n", time_total);
-                LOG("round num : %d  (excluded)\n", current_rount);
                 // PrintCacheNode_v2();
                 // GatherCacheMiss();
                 // GatherTransfer();
@@ -1357,7 +1351,6 @@ namespace sepgraph {
                     work_source_flush_vertex);
                     stream_s.Sync();
                 sw_execution.stop();
-               LOG("合并缓存时间 cache(compact time): %f ms (excluded)\n", sw_execution.ms());
             }
 
             void evication_cache(){
@@ -1381,7 +1374,6 @@ namespace sepgraph {
                     graph_datum.d_hotness);
                 stream_s.Sync();
                 sw_execution.stop();
-                LOG("缓存逐出时间 %f\n",sw_execution.ms());
             }
 
 
@@ -1504,92 +1496,115 @@ namespace sepgraph {
                 }
             }
 
-            void update_tree_add(std::pair<index_t,index_t> &local_begin,index_t &NumOfSnapShots){
-                // LOG("-----perform add-----\n");
-                auto &app_inst = *m_app_inst;
+            void ExecuteCpuGpuSplitInitial(AlgoVariant *next_policy) {
                 GraphDatum &graph_datum = *m_graph_datum;
-                Loader &load_update = *m_load_update;
-                groute::Stream &stream_s = *m_stream;
-                auto &vcsr_graph = m_vcsr_dev_graph_allocator->DeviceObject();
-                //init the zero copy policy
-                AlgoVariant next_policy[FLAGS_SEGMENT];
-                for(index_t i = 0; i < FLAGS_SEGMENT; i++){
-                    next_policy[i] = m_policy_decision_maker.GetInitPolicy();
-                }
-                // just update the vertex
-                read_del(local_begin,NumOfSnapShots);
-                cudaDeviceSynchronize();
-                read_add(local_begin,NumOfSnapShots);
-                cudaDeviceSynchronize();
-                add_edge_pr(local_begin,NumOfSnapShots);
-                del_edge_pr(local_begin,NumOfSnapShots);
-                local_begin.second += load_update.m_batch_size[NumOfSnapShots].second;
-                local_begin.first += load_update.m_batch_size[NumOfSnapShots].first;
-                m_vcsr_dev_graph_allocator->ReloadAllocator();
-                index_t seg_snode,seg_enode;
-                index_t stream_id;
-                float add_time = 0;
-                Stopwatch sw_load(true);
-                for(index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++){
-                    stream_id = seg_idx % FLAGS_n_stream;
-                    seg_snode = m_groute_context->seg_snode[seg_idx];
-                    seg_enode = m_groute_context->seg_enode[seg_idx];  
-                        RebuildWorklist_AllVertices(app_inst,
-                        graph_datum,
-                        stream[stream_id],seg_snode,seg_enode - seg_snode,seg_idx);
-                }
-                std::cout<<"sssp active all node "<<vcsr_graph.nnodes<<std::endl;
-                for(index_t stream_idx = 0; stream_idx < FLAGS_n_stream ; stream_idx++){
-                    stream[stream_idx].Sync();
-                }
-                // LOG("DEBUG1 \n");
-                // PreComputationBW();
+                m_cpu_gpu_split.BuildAll(
+                        m_vcsr_dev_graph_allocator->m_origin_graph,
+                        graph_datum.m_node_value_host,
+                        graph_datum.m_node_buffer_host,
+                        graph_datum.nnodes,
+                        static_cast<uint32_t>(FLAGS_cpu_sparse_threshold),
+                        CpuSplitThreadCount());
+                LoadGpuSplitFrontierToWorklists();
+                m_cpu_gpu_split.ResetCandidates(graph_datum.nnodes);
+
+                std::thread cpu_worker([&]() {
+                    m_cpu_gpu_split.Relax(
+                            m_vcsr_dev_graph_allocator->m_origin_graph,
+                            graph_datum.m_node_value_host,
+                            graph_datum.nnodes,
+                            static_cast<uint32_t>(FLAGS_cpu_sparse_threshold),
+                            false,
+                            CpuSplitThreadCount());
+                });
                 ExecutePolicy_All(next_policy);
-                // GatherTransfer();
-                sw_load.stop();
-                add_time+=sw_load.ms();
-                // GatherCacheMiss();
-                // GatherTransfer();
-                cudaDeviceSynchronize();
-                for(index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++){
-                    stream_id = seg_idx % FLAGS_n_stream;
-			        seg_snode = m_groute_context->seg_snode[seg_idx];                                    // start node
-			        seg_enode = m_groute_context->seg_enode[seg_idx];  
-			        RebuildArrayWorklist(app_inst,
-                        graph_datum,
-                        stream[stream_id],seg_snode,seg_enode - seg_snode,seg_idx);
-                }
-                // LOG("DEBUG2 \n");
-                bool convergence = false;
-                m_running_info.current_round = 0;
-                Stopwatch sw_con(true);
-                while(!convergence){
-                //   PreComputationBW();
-                  ExecutePolicy_Converge(next_policy);
-                //   GatherTransfer();
-                //   ExecutePolicy_SC(next_policy);
-                  int convergence_check = 0;
-                  for(index_t seg_id = 0; seg_id < FLAGS_SEGMENT; seg_id++){
-                       if(m_running_info.input_active_count_seg[seg_id] == 0){
-                           convergence_check++;
-                       }
-                   }
-                  if(convergence_check == FLAGS_SEGMENT){
-                        convergence = true;
-                  }
-                  if (m_running_info.current_round == 100 ) {//FLAGS_max_iteration
-                        convergence = true;
-                        LOG("Max iterations reached\n");
-                  } 
-                }
-                sw_con.stop();
-                add_time+=sw_con.ms();
-                LOG("total add time: %f ms (excluded)\n", add_time);
-                // GatherCacheMiss();
-                // GatherTransfer();
+                cpu_worker.join();
+
+                // GPU is complete, so CPU candidates may update shared state.
+                m_cpu_gpu_split.Merge(graph_datum.m_node_parent_host,
+                                      graph_datum.m_node_buffer_host,
+                                      graph_datum.nnodes);
+                SyncSplitGpuStreams();
+                ResetGpuSplitFrontier();
             }
 
-            void update_tree_del(std::pair<index_t,index_t> &local_begin,index_t &NumOfSnapShots){
+            void ExecuteGpuOnlyInitial(AlgoVariant *next_policy) {
+                auto &app_inst = *m_app_inst;
+                GraphDatum &graph_datum = *m_graph_datum;
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    index_t stream_id = seg_idx % FLAGS_n_stream;
+                    index_t seg_snode = m_groute_context->seg_snode[seg_idx];
+                    index_t seg_enode = m_groute_context->seg_enode[seg_idx];
+                    RebuildWorklist_AllVertices(
+                            app_inst, graph_datum, stream[stream_id],
+                            seg_snode, seg_enode - seg_snode, seg_idx);
+                }
+                SyncSplitGpuStreams();
+                ExecutePolicy_All(next_policy);
+            }
+
+            void ConvergeAfterAdd(AlgoVariant *next_policy,
+                                  bool use_cpu_gpu_split) {
+                m_running_info.current_round = 0;
+                uint32_t split_round = 0;
+                while (!SplitConverged()) {
+                    if (use_cpu_gpu_split) {
+                        ExecuteCpuGpuSplitDeltaRound(next_policy);
+                        split_round++;
+                    } else {
+                        ExecutePolicy_Converge(next_policy);
+                    }
+                    if ((use_cpu_gpu_split && split_round == 100) ||
+                        (!use_cpu_gpu_split &&
+                         m_running_info.current_round == 100)) {
+                        LOG("Max iterations reached\n");
+                        break;
+                    }
+                }
+            }
+
+            double update_tree_add(
+                    std::pair<index_t, index_t> &local_begin,
+                    index_t &NumOfSnapShots) {
+                GraphDatum &graph_datum = *m_graph_datum;
+                Loader &load_update = *m_load_update;
+                const bool use_cpu_gpu_split =
+                        FLAGS_cpu_sparse_threshold >= 0 &&
+                        graph_datum.m_node_state_zero_copy;
+
+                AlgoVariant next_policy[FLAGS_SEGMENT];
+                for (index_t i = 0; i < FLAGS_SEGMENT; i++) {
+                    next_policy[i] = m_policy_decision_maker.GetInitPolicy();
+                }
+
+                const index_t add_size =
+                        load_update.m_batch_size[NumOfSnapShots].first;
+                read_del(local_begin, NumOfSnapShots);
+                cudaDeviceSynchronize();
+                read_add(local_begin, NumOfSnapShots);
+                cudaDeviceSynchronize();
+                add_edge_pr(local_begin, NumOfSnapShots);
+                del_edge_pr(local_begin, NumOfSnapShots);
+                local_begin.second +=
+                        load_update.m_batch_size[NumOfSnapShots].second;
+                local_begin.first += add_size;
+                m_vcsr_dev_graph_allocator->ReloadAllocator();
+                m_trace_batch = NumOfSnapShots;
+
+                Stopwatch stopwatch(true);
+                if (use_cpu_gpu_split) {
+                    ExecuteCpuGpuSplitInitial(next_policy);
+                } else {
+                    ExecuteGpuOnlyInitial(next_policy);
+                }
+                cudaDeviceSynchronize();
+                RebuildActiveWorklistsAndCounts();
+                ConvergeAfterAdd(next_policy, use_cpu_gpu_split);
+                stopwatch.stop();
+                return stopwatch.ms();
+            }
+
+            double update_tree_del(std::pair<index_t,index_t> &local_begin,index_t &NumOfSnapShots){
                 auto &app_inst = *m_app_inst;
                 GraphDatum &graph_datum = *m_graph_datum;
                 Loader &load_update = *m_load_update;
@@ -1647,7 +1662,7 @@ namespace sepgraph {
                   } 
                 }
                 sw_del.stop();
-                LOG("删除 time: %f ms (excluded)\n", sw_del.ms());
+                return sw_del.ms();
                 // GatherCacheMiss();
                 // GatherTransfer();
                 // local_begin.second += load_update.m_batch_size[NumOfSnapShots].second;
@@ -1791,8 +1806,6 @@ namespace sepgraph {
                 }
                PostComputationBW_del();
                sw_execution.stop();
-            //    LOG("iter once for del time: %f ms (excluded)\n", sw_execution.ms());
-
             }
 
             void ExecutePolicy_add(AlgoVariant *algo_variant) {
@@ -1835,7 +1848,6 @@ namespace sepgraph {
                      stream[stream_idx].Sync();
                }
                 sw_execution.stop();
-               LOG("插入刷新缓存 time: %f ms (excluded)\n", sw_execution.ms());
             }
 
             void ExecutePolicy_Converge(AlgoVariant *algo_variant) {

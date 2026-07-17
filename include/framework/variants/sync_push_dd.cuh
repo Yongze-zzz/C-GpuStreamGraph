@@ -225,16 +225,14 @@ namespace sepgraph
                                         np_local_ca.start = vcsr_graph.vertices_[node].virtual_start;
                                         np_local_ca.size = vcsr_graph.vertices_[node].virtual_degree;
                                         np_local_ca.meta_data  = payload;
-                                        // total_act_d[node]++;
-                                        // total_act_d[node]+=np_local_ca.size;
+                                        total_act_d[node]+=np_local_ca.size;
                                     }else{
                                         np_local.start = vcsr_graph.begin_edge(node);
                                         vcsr_graph.vertices_[node].hotness[0]++;
                                         np_local.size =vcsr_graph.sync_vertices_[node].degree;
                                         np_local.meta_data = payload;
-                                        // total_act_d[node]++;
-                                        // total_act_d[node]+=np_local.size;
-                                        // count_gpu[node]++;
+                                        total_act_d[node]+=np_local.size;
+                                        count_gpu[node]+=np_local.size;
                                     }
 
                                 }
@@ -1413,16 +1411,13 @@ namespace sepgraph
                             np_local_ca.size = vcsr_graph.vertices_[node].virtual_degree;
                             np_local_ca.meta_data  = payload;
                             vcsr_graph.vertices_[node].hotness[0]+=1;
-                            // total_act_d[node]++;
-                            // total_act_d[node]+=np_local_ca.size;
+                            total_act_d[node]+=np_local_ca.size;
                             
                         }else{
-                            // total_act_d[node]++;
-                            
-                            // count_gpu[node]++;
                             np_local.start = vcsr_graph.begin_edge(node);
                             np_local.size = vcsr_graph.sync_vertices_[node].degree;
-                            // total_act_d[node]+=np_local.size;
+                            total_act_d[node]+=np_local.size;
+                            count_gpu[node]+=np_local.size;
                             vcsr_graph.vertices_[node].hotness[0]+=1;
                             np_local.meta_data = payload;
                         }
@@ -1503,6 +1498,21 @@ namespace sepgraph
                     {
                         const index_t node = work_source.get_work(tid);
                         TBuffer now_buff = atomicAdd(&node_buffer_datum[node],0);
+#if 0  // Debug trace for selected vertices.
+                        if (node == 36409715u || node == 31165827u ||
+                            node == 38120994u || node == 38317558u) {
+                            printf("[trace][gpu_source] v=%u payload=%u value=%u "
+                                   "parent=%u degree=%u cache=%u\n",
+                                   static_cast<unsigned>(node),
+                                   static_cast<unsigned>(now_buff),
+                                   static_cast<unsigned>(node_value_datum[node]),
+                                   static_cast<unsigned>(node_parent_datum[node]),
+                                   static_cast<unsigned>(
+                                           vcsr_graph.sync_vertices_[node].degree),
+                                   static_cast<unsigned>(
+                                           vcsr_graph.vertices_[node].cache));
+                        }
+#endif
                         if (now_buff!=UINT32_MAX)
                         {                                       
                             Payload<TBuffer> payload;
@@ -1513,17 +1523,15 @@ namespace sepgraph
                                 np_local_ca.start = vcsr_graph.vertices_[node].virtual_start;
                                 np_local_ca.size = vcsr_graph.vertices_[node].virtual_degree;
                                 np_local_ca.meta_data  = payload;
-                                // total_act_d[node]++;
-                                // total_act_d[node]+=np_local_ca.size;
+                                total_act_d[node]+=np_local_ca.size;
                                 vcsr_graph.vertices_[node].hotness[0]++;
                             }else{
                                 np_local.start = vcsr_graph.begin_edge(node);
                                 np_local.size = vcsr_graph.sync_vertices_[node].degree;
                                 np_local.meta_data = payload;
                                 vcsr_graph.vertices_[node].hotness[0]++;
-                                // total_act_d[node]++;
-                                // total_act_d[node]+=np_local.size;
-                                // count_gpu[node]++;
+                                total_act_d[node]+=np_local.size;
+                                count_gpu[node]+=np_local.size;
                             }
 
                             // printf("hotness %d\n",hotness.d_buffers[hotness.selector][node]);
