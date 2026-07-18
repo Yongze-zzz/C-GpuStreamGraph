@@ -161,7 +161,12 @@ public:
             const double remote_cost = (cost.gpu_scan + cost.remote_atomic) * e;
             const double buffered_cost =
                     (cost.gpu_scan + cost.local_atomic) * e + cost.remote_merge * v;
-            if (std::min(remote_cost, buffered_cost) < cpu_cost) {
+            const double selected_gpu_cost = cost.buffered_override == 0
+                    ? remote_cost
+                    : cost.buffered_override == 1
+                        ? buffered_cost
+                        : std::min(remote_cost, buffered_cost);
+            if (selected_gpu_cost < cpu_cost) {
                 gpu_frontier_.push_back(src);
                 gpu_source_buffer_.push_back(buffer[src]);
                 gpu_e += e;
