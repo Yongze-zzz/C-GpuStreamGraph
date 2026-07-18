@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 2.8)
 add_definitions(-w)
 # project(SEP-Graph)
 project(SEP-Graph LANGUAGES CUDA CXX)
+enable_testing()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 ############## DEPENDENCIES ##############
@@ -83,3 +84,8 @@ target_link_libraries(hybrid_cc ${EXTRA_LIBS} pthread)
 add_executable(gtools src/utils/parser.cpp src/utils/utils.cpp
         samples/tools/gtools.cpp)
 target_link_libraries(gtools gflags)
+
+cuda_add_executable(cpu_gpu_split_plan_test
+        tests/cpu_gpu_split_plan_test.cu)
+target_link_libraries(cpu_gpu_split_plan_test pthread)
+add_test(NAME cpu_gpu_split_plan_test COMMAND cpu_gpu_split_plan_test)

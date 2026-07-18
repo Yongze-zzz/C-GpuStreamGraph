@@ -28,6 +28,7 @@ DECLARE_bool(cpu_oom_baseline);
 DECLARE_bool(oom_um);
 DECLARE_int32(hybrid);
 DECLARE_double(cache);
+DECLARE_bool(split_state_hash);
 
 namespace hybrid_sssp
 {
@@ -351,6 +352,13 @@ bool HybridSSSP()
         // engine.DumpTraceVertices("after_del", NumOfSnapShots);
         double add_compute_time_ms = engine.add_edge(local_begin,NumOfSnapShots);
         double compute_time_ms = del_compute_time_ms + add_compute_time_ms;
+        if (FLAGS_split_state_hash) {
+            const auto hashes = engine.StateHash();
+            printf("[metric][state-hash] batch=%u value=%llu buffer=%llu\n",
+                   static_cast<unsigned>(NumOfSnapShots),
+                   static_cast<unsigned long long>(hashes.first),
+                   static_cast<unsigned long long>(hashes.second));
+        }
         printf("[metric][batch-summary] batch=%u compute_time_ms=%.3f del_compute_time_ms=%.3f add_compute_time_ms=%.3f\n",
                static_cast<unsigned>(NumOfSnapShots),
                compute_time_ms,

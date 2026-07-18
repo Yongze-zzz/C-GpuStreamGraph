@@ -115,6 +115,12 @@ DEFINE_double(remote_atomic_cost, 1.0, "Cost model: GPU remote atomic cost");
 DEFINE_double(local_atomic_cost, 0.05, "Cost model: GPU-local atomic cost");
 DEFINE_double(remote_merge_cost, 1.0, "Cost model: dirty-vertex merge cost");
 DEFINE_double(buffer_setup_cost, 0.0, "Cost model: per-round GPU buffer setup cost");
+DEFINE_double(split_tune_threshold, 1.15,
+              "Frontier tuning starts above this CPU/GPU predicted-cost ratio");
+DEFINE_double(split_tune_fraction, 0.10,
+              "Maximum fraction of active vertices moved by frontier tuning");
+DEFINE_bool(split_state_hash, false,
+            "Hash value/buffer after each batch for cross-mode validation");
 template<typename App>
 struct Skeleton {
     int operator()(int argc, char **argv) {
