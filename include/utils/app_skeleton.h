@@ -106,6 +106,15 @@ DEFINE_int32(cpu_sparse_threshold, -1,
              "CPU processes SSSP vertices with out-degree <= this value in host-accessible OOM modes; -1 keeps computation GPU-only");
 DEFINE_int32(cpu_threads, 0,
              "Demo: CPU worker threads for CPU/GPU split; 0 uses hardware_concurrency");
+DEFINE_string(cpu_gpu_split_policy, "degree",
+              "CPU/GPU split: degree, cost_remote, cost_buffered, or cost_auto");
+DEFINE_double(cpu_edge_cost, 1.0, "Cost model: CPU edge scan cost");
+DEFINE_double(cpu_update_cost, 0.0, "Cost model: CPU affected-vertex cost");
+DEFINE_double(gpu_scan_cost, 0.2, "Cost model: GPU zero-copy edge scan cost");
+DEFINE_double(remote_atomic_cost, 1.0, "Cost model: GPU remote atomic cost");
+DEFINE_double(local_atomic_cost, 0.05, "Cost model: GPU-local atomic cost");
+DEFINE_double(remote_merge_cost, 1.0, "Cost model: dirty-vertex merge cost");
+DEFINE_double(buffer_setup_cost, 0.0, "Cost model: per-round GPU buffer setup cost");
 template<typename App>
 struct Skeleton {
     int operator()(int argc, char **argv) {
