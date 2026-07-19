@@ -313,15 +313,21 @@ namespace groute {
         }
 
         uint32_t GetCount(const Stream &stream) const {
+            CopyCountAsync(stream);
+            stream.Sync();
+            return GetHostCount();
+        }
+
+        void CopyCountAsync(const Stream &stream) const {
             assert(m_current_slot >= 0 && m_current_slot < NUM_COUNTERS);
             GROUTE_CUDA_CHECK(
                     cudaMemcpyAsync(m_host_count, m_counters + m_current_slot, sizeof(uint32_t), cudaMemcpyDeviceToHost,
                                     stream.cuda_stream));
-            stream.Sync();
-            return *m_host_count;
         }
 
-        void SetLength(const Stream &stream, uint32_t new_length) {
+        uint32_t GetHostCount() const { return *m_host_count; }
+
+        void SetLengthAsync(const Stream &stream, uint32_t new_length) {
             assert(m_current_slot >= 0 && m_current_slot < NUM_COUNTERS);
             assert(new_length <= m_capacity);
 
@@ -330,6 +336,10 @@ namespace groute {
             GROUTE_CUDA_CHECK(
                     cudaMemcpyAsync(m_counters + m_current_slot, m_host_count, sizeof(uint32_t), cudaMemcpyHostToDevice,
                                     stream.cuda_stream));
+        }
+
+        void SetLength(const Stream &stream, uint32_t new_length) {
+            SetLengthAsync(stream, new_length);
             stream.Sync();
         }
 

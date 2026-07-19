@@ -71,6 +71,17 @@ DECLARE_double(remote_merge_cost);
 DECLARE_double(buffer_setup_cost);
 DECLARE_double(split_tune_threshold);
 DECLARE_double(split_tune_fraction);
+DECLARE_double(split_calibration_decay);
+DECLARE_double(split_calibration_outlier_ratio);
+DECLARE_double(split_calibration_max_change);
+DECLARE_uint64(split_calibration_min_edges);
+DECLARE_uint32(split_calibration_outlier_streak);
+DECLARE_bool(split_calibration);
+DECLARE_uint32(split_probe_interval);
+DECLARE_double(split_probe_fraction);
+DECLARE_uint64(split_parallel_min_vertices);
+DECLARE_int64(split_resident_capacity);
+DECLARE_uint32(split_buffer_sample_shift);
 
 namespace sepgraph {
     namespace engine {
@@ -855,13 +866,16 @@ namespace sepgraph {
             }
 
             index_t FindSegment(index_t node) {
-                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
-                    if (node >= m_groute_context->seg_snode[seg_idx] &&
-                        node < m_groute_context->seg_enode[seg_idx]) {
-                        return seg_idx;
-                    }
+                index_t low = 0;
+                index_t high = FLAGS_SEGMENT;
+                while (low < high) {
+                    const index_t mid = low + (high - low) / 2;
+                    if (node < m_groute_context->seg_enode[mid]) high = mid;
+                    else low = mid + 1;
                 }
-                return FLAGS_SEGMENT;
+                return low < FLAGS_SEGMENT &&
+                        node >= m_groute_context->seg_snode[low]
+                        ? low : FLAGS_SEGMENT;
             }
 
             double LoadGpuWork() {
@@ -890,7 +904,8 @@ namespace sepgraph {
                                 cudaMemcpyHostToDevice,
                                 stream[stream_id].cuda_stream));
                     }
-                    graph_datum.m_wl_array_in_seg[seg_idx].SetLength(stream[stream_id], count);
+                    graph_datum.m_wl_array_in_seg[seg_idx].SetLengthAsync(
+                            stream[stream_id], count);
                     graph_datum.seg_active_num[seg_idx] = count;
                     m_running_info.input_active_count_seg[seg_idx] = count;
                 }
@@ -913,33 +928,38 @@ namespace sepgraph {
 
             std::vector<index_t> ReadActive() {
                 GraphDatum &graph_datum = *m_graph_datum;
-                std::vector<index_t> active_frontier;
-                std::vector<index_t> segment_frontier;
+                std::vector<size_t> offsets(FLAGS_SEGMENT + 1, 0);
                 for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
-                    index_t stream_id = seg_idx % FLAGS_n_stream;
-                    uint32_t count = graph_datum.m_wl_array_in_seg[seg_idx].GetCount(
-                            stream[stream_id]);
+                    offsets[seg_idx + 1] = offsets[seg_idx] +
+                            static_cast<size_t>(
+                                    m_running_info.input_active_count_seg[seg_idx]);
+                }
+                std::vector<index_t> active_frontier(offsets.back());
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    const uint32_t count = static_cast<uint32_t>(
+                            offsets[seg_idx + 1] - offsets[seg_idx]);
                     if (count == 0) continue;
-
-                    segment_frontier.resize(count);
+                    const index_t stream_id = seg_idx % FLAGS_n_stream;
                     GROUTE_CUDA_CHECK(cudaMemcpyAsync(
-                            segment_frontier.data(),
+                            active_frontier.data() + offsets[seg_idx],
                             graph_datum.m_wl_array_in_seg[seg_idx].GetDeviceDataPtr(),
                             sizeof(index_t) * count,
                             cudaMemcpyDeviceToHost,
                             stream[stream_id].cuda_stream));
-                    stream[stream_id].Sync();
-                    active_frontier.insert(active_frontier.end(),
-                                           segment_frontier.begin(),
-                                           segment_frontier.end());
+                }
+                for (index_t stream_idx = 0;
+                     stream_idx < FLAGS_n_stream; ++stream_idx) {
+                    stream[stream_idx].Sync();
                 }
                 return active_frontier;
             }
 
             SplitStats RouteRound(int degree_threshold) {
                 GraphDatum &graph_datum = *m_graph_datum;
-                Stopwatch stopwatch(true);
+                Stopwatch read_watch(true);
                 std::vector<index_t> active = ReadActive();
+                read_watch.stop();
+                Stopwatch plan_watch(true);
                 SplitStats result;
                 if (FLAGS_cpu_gpu_split_policy == "degree") {
                     result = m_cpu_gpu_split.BuildActive(
@@ -951,29 +971,59 @@ namespace sepgraph {
                             active);
                     m_gpu_split_buffered = false;
                 } else {
-                    result = m_cpu_gpu_split.Split(
+                    result = m_cpu_gpu_split.PlanRound(
                             m_vcsr_dev_graph_allocator->m_origin_graph,
                             graph_datum.m_node_value_host,
                             graph_datum.m_node_buffer_host,
                             graph_datum.nnodes, active);
                     m_gpu_split_buffered = result.gpu_buffered;
                 }
-                stopwatch.stop();
-                result.build_time_ms = stopwatch.ms();
+                plan_watch.stop();
+                result.read_time_ms = read_watch.ms();
+                result.plan_time_ms = plan_watch.ms();
+                result.build_time_ms = result.read_time_ms + result.plan_time_ms;
                 LogSplit(result);
                 return result;
             }
 
             void LogSplit(const SplitStats &result) const {
-                LOG("AFFE=%llu AFFV=%llu cpu_AFFE=%llu gpu_AFFE=%llu gpu_AFFV_est=%llu cpu=%u gpu=%u tuned=%u cpu_cost=%.3f gpu_cost=%.3f gpu_mode=%s split_ms=%.3f\n",
+                LOG("AFFE=%llu AFFV=%llu AFFV_kind=%s cpu_AFFE=%llu cpu_AFFV_est=%llu gpu_AFFE=%llu gpu_AFFV_est=%llu resident=%llu cpu=%u gpu=%u tuned=%u probe=%u probe_AFFE=%llu gpu_idle=%u cpu_outliers=%u gpu_outliers=%u probe_samples=%u gpu_launch_ms=%.3f rate_samples=%u gpu_rate_ms_per_medge=%.3f gpu_model_samples=%u buffered_hit_rate=%.6f buffered_hit_samples=%llu buffered_local_AFFE=%llu buffered_remote_AFFE=%llu buffered_dirty_rate=%.6f model=%s pred_cpu_ms=%.3f pred_gpu_ms=%.3f pred_round_ms=%.3f gpu_mode=%s read_ms=%.3f plan_ms=%.3f split_ms=%.3f\n",
                     static_cast<unsigned long long>(result.affe),
                     static_cast<unsigned long long>(result.affv),
+                    result.affv_exact ? "exact" : "estimated",
                     static_cast<unsigned long long>(result.cpu_affe),
+                    static_cast<unsigned long long>(result.cpu_affv),
                     static_cast<unsigned long long>(result.gpu_affe),
                     static_cast<unsigned long long>(result.gpu_affv_estimate),
+                    static_cast<unsigned long long>(result.resident_vertices),
                     result.cpu_seed_count, result.gpu_seed_count,
-                    result.tuned_vertices, result.cpu_cost, result.gpu_cost,
-                    m_gpu_split_buffered ? "buffered" : "remote",
+                    result.tuned_vertices,
+                    result.probe_vertices,
+                    static_cast<unsigned long long>(result.probe_affe),
+                    result.gpu_idle_rounds,
+                    result.cpu_model_outliers,
+                    result.gpu_model_outliers,
+                    result.gpu_probe_samples,
+                    result.gpu_launch_ms,
+                    result.gpu_rate_samples,
+                    result.gpu_rate_ms_per_medge,
+                    result.gpu_model_samples,
+                    result.buffered_hit_rate,
+                    static_cast<unsigned long long>(
+                            result.buffered_hit_samples),
+                    static_cast<unsigned long long>(
+                            result.buffered_local_affe),
+                    static_cast<unsigned long long>(
+                            result.buffered_remote_affe),
+                    result.buffered_dirty_rate,
+                    result.model_calibrated ? "measured" : "configured",
+                    result.cpu_cost, result.gpu_cost,
+                    result.predicted_round_ms,
+                    m_gpu_split_buffered
+                            ? (result.resident_all ? "buffered" : "hybrid")
+                            : "remote",
+                    result.read_time_ms,
+                    result.plan_time_ms,
                     result.build_time_ms);
             }
 
@@ -988,6 +1038,22 @@ namespace sepgraph {
                 cost.buffer_setup = FLAGS_buffer_setup_cost;
                 cost.tune_threshold = FLAGS_split_tune_threshold;
                 cost.tune_fraction = FLAGS_split_tune_fraction;
+                cost.calibration_decay = FLAGS_split_calibration_decay;
+                cost.calibration_outlier_ratio =
+                        FLAGS_split_calibration_outlier_ratio;
+                cost.calibration_max_change =
+                        FLAGS_split_calibration_max_change;
+                cost.calibration_min_edges = FLAGS_split_calibration_min_edges;
+                cost.calibration_outlier_streak =
+                        FLAGS_split_calibration_outlier_streak;
+                cost.calibration_enabled = FLAGS_split_calibration;
+                cost.probe_interval = FLAGS_split_probe_interval;
+                cost.probe_fraction = FLAGS_split_probe_fraction;
+                cost.plan_threads = CpuThreads();
+                cost.parallel_min_vertices = static_cast<size_t>(
+                        FLAGS_split_parallel_min_vertices);
+                cost.resident_capacity = FLAGS_split_resident_capacity;
+                cost.buffer_sample_shift = FLAGS_split_buffer_sample_shift;
                 if (FLAGS_cpu_gpu_split_policy == "cost_remote") cost.buffered_override = 0;
                 if (FLAGS_cpu_gpu_split_policy == "cost_buffered") cost.buffered_override = 1;
                 return cost;
@@ -1009,7 +1075,8 @@ namespace sepgraph {
                     return ActiveCount();
                 }
 
-                if (!m_gpu_split_buffered) LoadGpuWork();
+                double upload_ms = 0.0;
+                if (!m_gpu_split_buffered) upload_ms = LoadGpuWork();
                 m_cpu_gpu_split.ResetCpu(graph_datum.nnodes);
                 double cpu_ms = 0.0;
                 std::thread cpu_worker([&]() {
@@ -1025,10 +1092,18 @@ namespace sepgraph {
                 });
                 double gpu_ms = 0.0;
                 if (m_gpu_split_buffered) {
-                    m_cpu_gpu_split.ConsumeGpu(graph_datum.m_node_value_host);
-                    gpu_ms = m_cpu_gpu_split.RunBuffered(
-                            m_vcsr_dev_graph_allocator->DeviceObject(), graph_datum.nnodes);
-                } else {
+                    if (split.gpu_seed_count != 0) {
+                        m_cpu_gpu_split.ConsumeGpu(
+                                graph_datum.m_node_value_host);
+                        gpu_ms = m_cpu_gpu_split.RunBuffered(
+                                m_vcsr_dev_graph_allocator->DeviceObject(),
+                                graph_datum.nnodes,
+                                graph_datum.m_node_parent_datum,
+                                graph_datum.m_node_buffer_datum,
+                                m_engine_options.GetLoadBalancing(
+                                        common::MsgPassing::PUSH));
+                    }
+                } else if (split.gpu_seed_count != 0) {
                     Stopwatch gpu_watch(true);
                     ExecutePolicy_DeltaNoPost(next_policy);
                     gpu_watch.stop();
@@ -1038,20 +1113,46 @@ namespace sepgraph {
 
                 uint32_t dirty_count = 0;
                 double gpu_merge_ms = 0.0;
-                if (m_gpu_split_buffered) {
+                if (m_gpu_split_buffered && split.gpu_seed_count != 0) {
                     gpu_merge_ms = m_cpu_gpu_split.MergeBuffered(
                             graph_datum.m_node_parent_datum,
                             graph_datum.m_node_buffer_datum, &dirty_count);
                     LOG("GpuBuffered dirty_merge=%u\n", dirty_count);
                 }
+                const uint64_t cpu_dirty_count = m_cpu_gpu_split.CpuDirtyCount();
                 const double cpu_merge_ms = m_cpu_gpu_split.MergeCpu(
                         graph_datum.m_node_parent_host,
                         graph_datum.m_node_buffer_host,
                         graph_datum.nnodes);
-                LOG("SplitExec cpu_ms=%.3f gpu_ms=%.3f gpu_merge_ms=%.3f cpu_merge_ms=%.3f remote_atomic_attempts=%llu dirty_merge=%u\n",
-                    cpu_ms, gpu_ms, gpu_merge_ms, cpu_merge_ms,
-                    static_cast<unsigned long long>(
-                            m_gpu_split_buffered ? 0 : split.gpu_affe), dirty_count);
+                const uint64_t buffered_local_samples = m_gpu_split_buffered
+                        ? m_cpu_gpu_split.BufferedLocalSamples() : 0;
+                const uint64_t buffered_remote_samples = m_gpu_split_buffered
+                        ? m_cpu_gpu_split.BufferedRemoteSamples() : 0;
+                const uint64_t remote_atomic_attempts = m_gpu_split_buffered
+                        ? m_cpu_gpu_split.BufferedRemoteEstimate(split.gpu_affe)
+                        : split.gpu_affe;
+                if (FLAGS_cpu_gpu_split_policy != "degree") {
+                    SplitFeedback feedback;
+                    feedback.cpu_affe = split.cpu_affe;
+                    feedback.gpu_affe = split.gpu_affe;
+                    feedback.gpu_affv = dirty_count;
+                    feedback.gpu_local_samples = buffered_local_samples;
+                    feedback.gpu_remote_samples = buffered_remote_samples;
+                    feedback.cpu_ms = cpu_ms;
+                    feedback.gpu_ms = gpu_ms;
+                    feedback.gpu_merge_ms = gpu_merge_ms;
+                    feedback.gpu_buffered = m_gpu_split_buffered;
+                    feedback.gpu_probe = split.probe_vertices != 0;
+                    m_cpu_gpu_split.Report(feedback);
+                }
+                LOG("SplitExec cpu_ms=%.3f gpu_ms=%.3f gpu_merge_ms=%.3f cpu_merge_ms=%.3f upload_ms=%.3f cpu_dirty=%llu remote_atomic_attempts=%llu remote_atomic_exact=%u buffered_local_samples=%llu buffered_remote_samples=%llu dirty_merge=%u\n",
+                    cpu_ms, gpu_ms, gpu_merge_ms, cpu_merge_ms, upload_ms,
+                    static_cast<unsigned long long>(cpu_dirty_count),
+                    static_cast<unsigned long long>(remote_atomic_attempts),
+                    (!m_gpu_split_buffered || split.resident_all) ? 1u : 0u,
+                    static_cast<unsigned long long>(buffered_local_samples),
+                    static_cast<unsigned long long>(buffered_remote_samples),
+                    dirty_count);
                 SyncGpu();
                 m_cpu_gpu_split.Clear();
                 RebuildActive();
@@ -1084,8 +1185,16 @@ namespace sepgraph {
                 }
                 for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
                     index_t stream_id = seg_idx % FLAGS_n_stream;
-                    index_t active_count =
-                            graph_datum.m_wl_array_in_seg[seg_idx].GetCount(stream[stream_id]);
+                    graph_datum.m_wl_array_in_seg[seg_idx].CopyCountAsync(
+                            stream[stream_id]);
+                }
+                for (index_t stream_idx = 0;
+                     stream_idx < FLAGS_n_stream; ++stream_idx) {
+                    stream[stream_idx].Sync();
+                }
+                for (index_t seg_idx = 0; seg_idx < FLAGS_SEGMENT; seg_idx++) {
+                    const index_t active_count =
+                            graph_datum.m_wl_array_in_seg[seg_idx].GetHostCount();
                     graph_datum.seg_active_num[seg_idx] = active_count;
                     m_running_info.input_active_count_seg[seg_idx] = active_count;
                 }
@@ -1619,7 +1728,8 @@ namespace sepgraph {
                     m_cpu_gpu_split.Clear();
                     return;
                 }
-                if (!m_gpu_split_buffered) LoadGpuWork();
+                double upload_ms = 0.0;
+                if (!m_gpu_split_buffered) upload_ms = LoadGpuWork();
                 m_cpu_gpu_split.ResetCpu(graph_datum.nnodes);
 
                 double cpu_ms = 0.0;
@@ -1636,10 +1746,18 @@ namespace sepgraph {
                 });
                 double gpu_ms = 0.0;
                 if (m_gpu_split_buffered) {
-                    m_cpu_gpu_split.ConsumeGpu(graph_datum.m_node_value_host);
-                    gpu_ms = m_cpu_gpu_split.RunBuffered(
-                            m_vcsr_dev_graph_allocator->DeviceObject(), graph_datum.nnodes);
-                } else {
+                    if (split.gpu_seed_count != 0) {
+                        m_cpu_gpu_split.ConsumeGpu(
+                                graph_datum.m_node_value_host);
+                        gpu_ms = m_cpu_gpu_split.RunBuffered(
+                                m_vcsr_dev_graph_allocator->DeviceObject(),
+                                graph_datum.nnodes,
+                                graph_datum.m_node_parent_datum,
+                                graph_datum.m_node_buffer_datum,
+                                m_engine_options.GetLoadBalancing(
+                                        common::MsgPassing::PUSH));
+                    }
+                } else if (split.gpu_seed_count != 0) {
                     Stopwatch gpu_watch(true);
                     ExecutePolicy_All(next_policy);
                     gpu_watch.stop();
@@ -1649,19 +1767,45 @@ namespace sepgraph {
 
                 uint32_t dirty_count = 0;
                 double gpu_merge_ms = 0.0;
-                if (m_gpu_split_buffered) {
+                if (m_gpu_split_buffered && split.gpu_seed_count != 0) {
                     gpu_merge_ms = m_cpu_gpu_split.MergeBuffered(
                             graph_datum.m_node_parent_datum,
                             graph_datum.m_node_buffer_datum, &dirty_count);
                 }
+                const uint64_t cpu_dirty_count = m_cpu_gpu_split.CpuDirtyCount();
                 const double cpu_merge_ms = m_cpu_gpu_split.MergeCpu(
                         graph_datum.m_node_parent_host,
                         graph_datum.m_node_buffer_host,
                         graph_datum.nnodes);
-                LOG("SplitBatch cpu_ms=%.3f gpu_ms=%.3f gpu_merge_ms=%.3f cpu_merge_ms=%.3f remote_atomic_attempts=%llu dirty_merge=%u\n",
-                    cpu_ms, gpu_ms, gpu_merge_ms, cpu_merge_ms,
-                    static_cast<unsigned long long>(
-                            m_gpu_split_buffered ? 0 : split.gpu_affe), dirty_count);
+                const uint64_t buffered_local_samples = m_gpu_split_buffered
+                        ? m_cpu_gpu_split.BufferedLocalSamples() : 0;
+                const uint64_t buffered_remote_samples = m_gpu_split_buffered
+                        ? m_cpu_gpu_split.BufferedRemoteSamples() : 0;
+                const uint64_t remote_atomic_attempts = m_gpu_split_buffered
+                        ? m_cpu_gpu_split.BufferedRemoteEstimate(split.gpu_affe)
+                        : split.gpu_affe;
+                if (FLAGS_cpu_gpu_split_policy != "degree") {
+                    SplitFeedback feedback;
+                    feedback.cpu_affe = split.cpu_affe;
+                    feedback.gpu_affe = split.gpu_affe;
+                    feedback.gpu_affv = dirty_count;
+                    feedback.gpu_local_samples = buffered_local_samples;
+                    feedback.gpu_remote_samples = buffered_remote_samples;
+                    feedback.cpu_ms = cpu_ms;
+                    feedback.gpu_ms = gpu_ms;
+                    feedback.gpu_merge_ms = gpu_merge_ms;
+                    feedback.gpu_buffered = m_gpu_split_buffered;
+                    feedback.gpu_probe = split.probe_vertices != 0;
+                    m_cpu_gpu_split.Report(feedback);
+                }
+                LOG("SplitBatch cpu_ms=%.3f gpu_ms=%.3f gpu_merge_ms=%.3f cpu_merge_ms=%.3f upload_ms=%.3f cpu_dirty=%llu remote_atomic_attempts=%llu remote_atomic_exact=%u buffered_local_samples=%llu buffered_remote_samples=%llu dirty_merge=%u\n",
+                    cpu_ms, gpu_ms, gpu_merge_ms, cpu_merge_ms, upload_ms,
+                    static_cast<unsigned long long>(cpu_dirty_count),
+                    static_cast<unsigned long long>(remote_atomic_attempts),
+                    (!m_gpu_split_buffered || split.resident_all) ? 1u : 0u,
+                    static_cast<unsigned long long>(buffered_local_samples),
+                    static_cast<unsigned long long>(buffered_remote_samples),
+                    dirty_count);
                 SyncGpu();
                 m_cpu_gpu_split.Clear();
             }

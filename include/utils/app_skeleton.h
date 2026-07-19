@@ -117,8 +117,30 @@ DEFINE_double(remote_merge_cost, 1.0, "Cost model: dirty-vertex merge cost");
 DEFINE_double(buffer_setup_cost, 0.0, "Cost model: per-round GPU buffer setup cost");
 DEFINE_double(split_tune_threshold, 1.15,
               "Frontier tuning starts above this CPU/GPU predicted-cost ratio");
-DEFINE_double(split_tune_fraction, 0.10,
+DEFINE_double(split_tune_fraction, 1.0,
               "Maximum fraction of active vertices moved by frontier tuning");
+DEFINE_double(split_calibration_decay, 0.90,
+              "Decay applied to measured CPU/GPU cost samples");
+DEFINE_double(split_calibration_outlier_ratio, 3.0,
+              "Reject one-off measured times above this prediction ratio");
+DEFINE_double(split_calibration_max_change, 2.0,
+              "Maximum accepted sample change relative to its prediction");
+DEFINE_uint64(split_calibration_min_edges, 10000,
+              "Minimum AFFE required to update a measured cost model");
+DEFINE_uint32(split_calibration_outlier_streak, 3,
+              "Consecutive outliers required before relearning a cost model");
+DEFINE_bool(split_calibration, true,
+            "Use measured CPU/GPU times to calibrate frontier planning");
+DEFINE_uint32(split_probe_interval, 8,
+              "GPU-idle rounds before scheduling a small calibration probe");
+DEFINE_double(split_probe_fraction, 0.03,
+              "Fraction of round AFFE used by a GPU calibration probe");
+DEFINE_uint64(split_parallel_min_vertices, 4096,
+              "Minimum active vertices for parallel CPU frontier planning");
+DEFINE_int64(split_resident_capacity, 1000000,
+             "Buffered target slots kept for a batch; -1 keeps all targets resident");
+DEFINE_uint32(split_buffer_sample_shift, 10,
+              "Sample one in 2^N Buffered edges for resident-hit calibration");
 DEFINE_bool(split_state_hash, false,
             "Hash value/buffer after each batch for cross-mode validation");
 template<typename App>
